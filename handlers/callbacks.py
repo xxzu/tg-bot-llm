@@ -82,47 +82,52 @@ FEATURE_LIST_TEXT = """
 <b>🤖 喵喵Bot 功能列表</b>
 
 <b>━━━ 🎯 核心 AI 功能 ━━━</b>
-• <b>文本对话</b> - 与 Gemini AI 多轮对话，支持上下文记忆
+• <b>文本对话</b> - 与 AI 多轮对话，支持上下文记忆与续聊（群内回复后短时间内可免 @ 继续）
+• <b>网络检索</b> - 支持 tools 的模型可搜索网页并抓取文章全文（websearch + webfetch）
 • <b>图片理解</b> - 私聊发图：AI 描述内容；群内新人/首图：视觉审图（违规删图+简短说明）
 • <b>语音输入</b> - 发送语音消息，自动转文字后发给 AI
 • <b>语音回复</b> - 可选开启 AI 回复的语音版本
 
 <b>━━━ ⚙️ 模型切换 ━━━</b>
-• <b>Gemini 3 Pro</b> - 最新最强模型
-• <b>Gemini 2.0 Flash</b> - 快速响应模型
-• <b>Gemini 1.5 Pro</b> - 稳定可靠模型
+• <b>Gemini 3 Pro / 2.0 Flash / 1.5 Pro</b>
+• <b>🚀 NVIDIA 模型</b>、<b>🌐 OpenRouter 模型</b>（更多外部模型）
 
 <b>━━━ 💬 对话管理 ━━━</b>
-• <b>显示上下文</b> - 查看当前对话历史
-• <b>清除上下文</b> - 清空对话历史重新开始
-• <b>系统角色</b> - 自定义 AI 的角色/人设
+• <b>显示 / 清除上下文</b> - 查看或清空对话历史
+• <b>系统角色 / 音色</b> - 自定义 AI 人设与语音音色
 
-<b>━━━ 👥 群组功能 ━━━</b>
-• <b>唤醒词</b> - 消息含「喵」「喵喵」或「晚安」时响应
-• <b>@机器人</b> - 在群组中 @机器人发消息
-• <b>回复机器人</b> - 回复机器人的消息继续对话
+<b>━━━ 🗣️ 群组互动（人人可用）━━━</b>
+• <code>/q</code> - 回复一条消息收录为语录
+• <code>/qrand</code> - 随机抽取一条本群语录
+• <code>/qlist</code> - 查看语录列表
+• <code>/wordcloud</code> - 最近 200 条消息词云/词频
+• <code>/coins</code> - 查看你的喵喵币（群聊发言随机获得）
+• <code>/buyrole 角色描述</code> - 用喵喵币为本群购买自定义系统角色
+• <code>/摸 /拍 /抱 @某人</code> - 轻量互动
+
+<b>━━━ 🧩 群组配置（管理员）━━━</b>
+• <code>/config</code> - 群功能开关面板（AI 回复 / 贝叶斯 / VL 审核 / AI tools / 网络检索 / 服务消息删除 / 机器人管控）
+• <code>/prompt</code> - 查看本群人设；<code>/prompt 文本</code> 设置，<code>/prompt reset</code> 恢复默认
 
 <b>━━━ 🛡️ 群组管理（管理员）━━━</b>
-• <code>/ban</code> - 封禁用户
-• <code>/unban</code> - 解封用户  
+• <code>/ban</code> - 封禁用户（回复 / <code>/ban id</code> / <code>/ban @用户名 [原因]</code>；机器人会连带封禁背后真人）
+• <code>/unban</code> - 解封用户
 • <code>/kick</code> - 踢出用户
 • <code>/warn</code> - 警告用户
 • <code>/mute [小时]</code> - 禁言用户
 • <code>/del</code> - 删除消息
 • <code>/stats</code> - 查看违规统计
-• <code>/ignore</code> - 忽略用户（不回复）
-• <code>/unignore</code> - 取消忽略
-• <code>/ignorelist</code> - 忽略列表
-• <code>/markspam</code> - 标记广告并训练
-• <code>/listspam</code> - 广告记录列表
-• <code>/listbanuser</code> - 封禁列表
-• <code>/feedspam</code> - 投喂广告样本
-• <code>/markham</code> - 标为正常（纠正误杀）
-• <code>/grouphelp</code> - 完整说明
+• <code>/ignore</code> /<code>/unignore</code> /<code>/ignorelist</code> - 忽略用户
+• <code>/markspam</code> /<code>/markham</code> - 标记广告 / 纠正误杀并训练
+• <code>/listspam</code> /<code>/listbanuser</code> /<code>/feedspam</code> - 广告记录 / 封禁列表 / 投喂样本
+• <code>/grouphelp</code> - 完整群管说明
 
 <b>━━━ 🚫 贝叶斯广告拦截 ━━━</b>
 • 自动识别广告并删消息；累计 3 次封禁（可配置）
 • 详见 <code>/grouphelp</code>
+
+<b>━━━ 🔧 其它 ━━━</b>
+• <code>/reload</code> - 热重载配置（仅 Owner）
 """
 
 

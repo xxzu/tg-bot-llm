@@ -1,28 +1,6 @@
 # 由 scripts/sync_openrouter_free_models.py 自动生成，请勿手改。
 # 使用 OPENROUTER_API_KEY 调用 GET https://openrouter.ai/api/v1/models
 models:
-- id: arcee-ai/trinity-large-thinking:free
-  key: arcee_ai_trinity_large_thinking_free
-  provider: openrouter
-  menu: openrouter
-  display_name: 'Arcee AI: Trinity Large Thinking (free)'
-  button_label: '🆓 Arcee AI: Trinity Large Thinking (free)'
-  capabilities:
-  - chat
-  - stream
-  - tools
-  inference_profile: openrouter_default
-- id: baidu/cobuddy:free
-  key: baidu_cobuddy_free
-  provider: openrouter
-  menu: openrouter
-  display_name: 'Baidu Qianfan: CoBuddy (free)'
-  button_label: '🆓 Baidu Qianfan: CoBuddy (free)'
-  capabilities:
-  - chat
-  - stream
-  - tools
-  inference_profile: openrouter_default
 - id: cognitivecomputations/dolphin-mistral-24b-venice-edition:free
   key: cognitivecomputations_dolphin_mistral_24_0b464dce
   provider: openrouter
@@ -139,6 +117,18 @@ models:
   - chat
   - stream
   - tools
+  inference_profile: openrouter_default
+- id: moonshotai/kimi-k2.6:free
+  key: moonshotai_kimi_k2_6_free
+  provider: openrouter
+  menu: openrouter
+  display_name: 'MoonshotAI: Kimi K2.6 (free)'
+  button_label: '🆓 MoonshotAI: Kimi K2.6 (free)'
+  capabilities:
+  - chat
+  - stream
+  - tools
+  - vision
   inference_profile: openrouter_default
 - id: nousresearch/hermes-3-llama-3.1-405b:free
   key: nousresearch_hermes_3_llama_3_1_405b_free

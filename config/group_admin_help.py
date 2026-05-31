@@ -42,9 +42,22 @@ GROUP_ADMIN_HELP_HTML = """
 
 <b>/grouphelp</b> — 显示本说明
 
+<b>━━ 机器人管控（anti-ad-bot）━━</b>
+新机器人入群 5 分钟内未被设为管理员 → <b>自动永久禁言 + 群内提示管理员</b>（默认开启，可在 <code>/config</code> 按群关闭）。我们自己、已是管理员或白名单内的机器人不会被禁言。
+<code>/allowbot &lt;id|@user&gt;</code> 🔒 加白名单（永不禁言）
+<code>/unallowbot &lt;id|@user&gt;</code> 🔒 移出白名单
+<code>/listbots</code> 🔒 列出本群已知机器人及状态（管理员/禁言/白名单/入群时间）
+<code>/unmute</code> 🔒 解除禁言（回复消息或 <code>/unmute &lt;id|@user&gt;</code>）
+<i>注：需机器人具备「封禁用户」权限；且机器人须为群管理员才能收到成员变更事件。</i>
+
 <b>━━ 可选扩展（手动群管）━━</b>
-<code>/unban</code> <code>/del</code> <code>/mute</code> <code>/ban</code> <code>/kick</code> <code>/warn</code>
+<code>/unban</code> <code>/del</code> <code>/mute</code> <code>/unmute</code> <code>/ban</code> <code>/kick</code> <code>/warn</code>
 <code>/ignore</code> <code>/unignore</code> <code>/ignorelist</code> <code>/stats</code>
+
+<b>━━ AI 网络工具（Agent）━━</b>
+支持 function calling 的模型可自动 <b>搜索网页</b>（websearch）并<b>抓取文章全文</b>（webfetch）。
+群内可在 <code>/config</code> 关闭「网络检索」；Gemini 暂不支持工具调用。
+可选配置远程 Crawl4AI：<code>AGENT_CRAWL_API_URL</code>（JS 渲染页面）。
 
 <b>━━ 环境变量 ━━</b>
 <code>BAYES_SPAM_ENABLED</code> · <code>BAYES_SPAM_THRESHOLD</code>（默认 0.94）

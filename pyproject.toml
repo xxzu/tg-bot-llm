@@ -19,10 +19,24 @@ dependencies = [
     "pytz>=2024.1",
     "pyyaml>=6.0",
     "jieba>=0.42.0",
+    "wordcloud>=1.9.0",
+    "duckduckgo-search>=6.0.0",
+    "httpx>=0.27.0",
+    "trafilatura>=2.0.0",
+    "beautifulsoup4>=4.12.0",
 ]
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.2.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+# crawl4ai = ["crawl4ai>=0.8.6"]  # optional local JS render; prefer remote AGENT_CRAWL_API_URL
+
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
 
 [tool.uv]
 package = false

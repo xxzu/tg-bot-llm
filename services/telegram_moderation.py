@@ -261,6 +261,10 @@ async def execute_moderation(
             ok = await unban_user(chat_id, target_user_id)
             result["ok"] = ok
             result["message"] = "已解封" if ok else "解封失败"
+        elif action == "unmute":
+            ok = await group_admin.unmute_user(bot, chat_id, target_user_id)
+            result["ok"] = ok
+            result["message"] = "已解除禁言" if ok else "解除禁言失败"
         else:
             result["message"] = f"未知动作: {action}"
     except Exception as e:

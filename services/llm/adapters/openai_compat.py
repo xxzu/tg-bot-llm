@@ -212,7 +212,15 @@ async def complete_with_tools(
     tool_ctx: ModerationToolContext,
     *,
     max_tool_rounds: int = 3,
+    tools: Optional[List[dict]] = None,
+    tool_executor=None,
+    tool_choice: Any = "auto",
 ) -> str:
+    tools = tools or OPENAI_MODERATION_TOOLS
+    executor = tool_executor or (
+        lambda name, args, _ctx: execute_tool(name, args, tool_ctx)
+    )
+
     messages = build_chat_messages_from_request(request)
     headers = _auth_headers(provider)
     extra = dict(registry.inference_payload(spec))
@@ -223,8 +231,8 @@ async def complete_with_tools(
         payload = {
             "model": spec.id,
             "messages": working,
-            "tools": OPENAI_MODERATION_TOOLS,
-            "tool_choice": "auto",
+            "tools": tools,
+            "tool_choice": tool_choice,
             **extra,
         }
         result = await _post_json(
@@ -239,7 +247,12 @@ async def complete_with_tools(
                 name = fn.get("name", "")
                 raw_args = fn.get("arguments") or "{}"
                 tid = tc.get("id") or f"call_{round_i}"
-                tool_out = await execute_tool(name, raw_args, tool_ctx)
+                if asyncio.iscoroutinefunction(executor):
+                    tool_out = await executor(name, raw_args, tool_ctx)
+                else:
+                    tool_out = executor(name, raw_args, tool_ctx)
+                    if asyncio.iscoroutine(tool_out):
+                        tool_out = await tool_out
                 working.append(
                     {"role": "tool", "tool_call_id": tid, "content": tool_out}
                 )

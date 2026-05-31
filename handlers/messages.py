@@ -18,12 +18,14 @@ from models.database import (
     model_storage_ids,
     save_user_data,
 )
+from models.group_config import is_ai_reply_enabled, is_bayes_enabled, is_vl_image_mod_enabled
 from services.application.dto import IncomingChatContext, ReplyDeliveryMode
 from services.application.message_use_cases import (
     HandlePhotoMessageUseCase,
     HandleTextMessageUseCase,
 )
 from services.application.response_presenter import ResponsePresenter
+from services.application.trigger_policy import evaluate_group_trigger
 from services.group_admin import group_admin
 from services.group_admin.image_moderation import moderate_group_photo
 from services.voice import process_voice_message, text_to_speech
@@ -112,6 +114,8 @@ async def _ensure_group_gate(bot, message: Message) -> bool:
     subject_id = await _moderation_subject_user_id(message, group_admin)
     if subject_id is not None and group_admin.is_ignored(message.chat.id, subject_id):
         return True
+    if not await is_bayes_enabled(message.chat.id):
+        return False
     return await group_admin.check_and_handle_message(bot, message)
 
 
@@ -150,11 +154,12 @@ async def chatgpt_text_handler(message: Message):
         return
 
     incoming = _build_incoming(message, bot_id, bot_username)
-    if chat_type in ("group", "supergroup") and not (
-        incoming.is_reply_to_bot
-        or (incoming.is_mention and (incoming.message_text or incoming.has_voice))
-        or incoming.has_wake_word
-    ):
+    if chat_type in ("group", "supergroup"):
+        if not await is_ai_reply_enabled(chat_id):
+            return
+        if not evaluate_group_trigger(incoming):
+            return
+    elif not evaluate_group_trigger(incoming):
         return
 
     if chat_type == "private" and user_id not in OWNER_ID:
@@ -239,17 +244,21 @@ async def chatgpt_photo_vision_handler(message: Message, state: FSMContext):
         should_check = await group_admin.should_check_image(bot, chat_id, user_id)
         if not should_check:
             return
-        if await group_admin.check_and_handle_message(bot, message):
+        if await is_bayes_enabled(chat_id):
+            if await group_admin.check_and_handle_message(bot, message):
+                await group_admin.record_image_sent(chat_id, user_id)
+                return
+        if await is_vl_image_mod_enabled(chat_id):
+            mod_outcome = await moderate_group_photo(bot, message)
             await group_admin.record_image_sent(chat_id, user_id)
-            return
-        mod_outcome = await moderate_group_photo(bot, message)
-        await group_admin.record_image_sent(chat_id, user_id)
-        if mod_outcome.brief_notice:
-            await message.answer(mod_outcome.brief_notice)
-        elif mod_outcome.error:
-            import logging
+            if mod_outcome.brief_notice:
+                await message.answer(mod_outcome.brief_notice)
+            elif mod_outcome.error:
+                import logging
 
-            logging.warning("群聊图片审核: %s", mod_outcome.error)
+                logging.warning("群聊图片审核: %s", mod_outcome.error)
+        else:
+            await group_admin.record_image_sent(chat_id, user_id)
         return
 
     if chat_type == "private" and user_id not in OWNER_ID:

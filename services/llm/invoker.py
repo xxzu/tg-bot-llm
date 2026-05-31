@@ -3,12 +3,22 @@
 """
 from __future__ import annotations
 
-from typing import AsyncIterator, Optional
+import asyncio
+from typing import Any, AsyncIterator, Optional
 
+from config.performance import (
+    CHAT_TIMEOUT_SEC,
+    CHAT_TOOLS_TIMEOUT_SEC,
+    STREAM_FIRST_TOKEN_TIMEOUT_SEC,
+)
 from services.llm.adapters import gemini_adapter, openai_compat
 from services.llm.registry import LLMRegistry, ModelSpec, get_registry
 from services.llm.types import LLMChatRequest, LLMVisionRequest
+from services.agent_tools import AgentToolContext, execute_agent_tool
 from services.ports.moderation_context import ModerationToolContext
+
+# 超时统一的可读错误（由 message_use_cases 的 except 分支透传给用户）
+LLM_TIMEOUT_MESSAGE = "模型响应超时，请重试或换模型"
 
 
 class LLMInvoker:
@@ -42,8 +52,13 @@ class LLMInvoker:
         self._require_available(spec, prov)
 
         if prov.kind == "gemini":
-            return await gemini_adapter.complete(request)
-        return await openai_compat.complete(self._registry, prov, spec, request)
+            coro = gemini_adapter.complete(request)
+        else:
+            coro = openai_compat.complete(self._registry, prov, spec, request)
+        try:
+            return await asyncio.wait_for(coro, timeout=CHAT_TIMEOUT_SEC)
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(LLM_TIMEOUT_MESSAGE) from e
 
     async def iter_chat(self, request: LLMChatRequest) -> AsyncIterator[str]:
         spec = self._require_model(request.model_id)
@@ -51,13 +66,22 @@ class LLMInvoker:
         self._require_available(spec, prov)
 
         if prov.kind == "gemini":
-            async for piece in gemini_adapter.iter_complete(request):
-                yield piece
-            return
+            source = gemini_adapter.iter_complete(request)
+        else:
+            source = openai_compat.iter_complete(self._registry, prov, spec, request)
 
-        async for piece in openai_compat.iter_complete(
-            self._registry, prov, spec, request
-        ):
+        # 仅对「等待首个 token」施加超时；首包到达后不再限制整体时长，避免长答案被截断
+        iterator = source.__aiter__()
+        try:
+            first = await asyncio.wait_for(
+                iterator.__anext__(), timeout=STREAM_FIRST_TOKEN_TIMEOUT_SEC
+            )
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(LLM_TIMEOUT_MESSAGE) from e
+        except StopAsyncIteration:
+            return
+        yield first
+        async for piece in iterator:
             yield piece
 
     async def chat_with_tools(
@@ -72,9 +96,56 @@ class LLMInvoker:
         self._require_available(spec, prov)
         if prov.kind == "gemini":
             raise ValueError("Gemini 暂不支持群管 tools")
-        return await openai_compat.complete_with_tools(
-            self._registry, prov, spec, request, tool_ctx
+        try:
+            return await asyncio.wait_for(
+                openai_compat.complete_with_tools(
+                    self._registry, prov, spec, request, tool_ctx
+                ),
+                timeout=CHAT_TOOLS_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(LLM_TIMEOUT_MESSAGE) from e
+
+    async def chat_with_agent_tools(
+        self,
+        request: LLMChatRequest,
+        agent_ctx: AgentToolContext,
+        tools: list,
+        *,
+        tool_choice: Any = "auto",
+    ) -> str:
+        spec = self._require_model(request.model_id)
+        if not spec.supports("tools"):
+            raise ValueError(f"模型 {spec.id} 不支持 function calling")
+        prov = self._require_provider(spec)
+        self._require_available(spec, prov)
+        if prov.kind == "gemini":
+            raise ValueError("Gemini 暂不支持 agent tools")
+
+        async def _exec(name, args, _ctx):
+            return await execute_agent_tool(name, args, agent_ctx)
+
+        mod_ctx = agent_ctx.moderation_ctx or ModerationToolContext(
+            chat_id=agent_ctx.chat_id,
+            operator_user_id=agent_ctx.operator_user_id,
+            requester_is_admin=False,
         )
+        try:
+            return await asyncio.wait_for(
+                openai_compat.complete_with_tools(
+                    self._registry,
+                    prov,
+                    spec,
+                    request,
+                    mod_ctx,
+                    tools=tools,
+                    tool_executor=_exec,
+                    tool_choice=tool_choice,
+                ),
+                timeout=CHAT_TOOLS_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(LLM_TIMEOUT_MESSAGE) from e
 
     async def vision(self, request: LLMVisionRequest) -> str:
         spec = self._require_model(request.model_id)

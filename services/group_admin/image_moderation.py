@@ -65,6 +65,11 @@ async def moderate_group_photo(
     if not GROUP_IMAGE_MOD_ENABLED:
         return GroupImageModerationOutcome(checked=False)
 
+    from models.group_config import is_vl_image_mod_enabled
+
+    if not await is_vl_image_mod_enabled(message.chat.id):
+        return GroupImageModerationOutcome(checked=False)
+
     if message.chat.type not in ("group", "supergroup"):
         return GroupImageModerationOutcome(checked=False)
 

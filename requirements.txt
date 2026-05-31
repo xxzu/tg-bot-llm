@@ -1,28 +1,15 @@
-# Gemini Telegram Bot 依赖
-
-# Telegram Bot
+# 兼容 pip / CI；项目以 pyproject.toml + uv.lock 为准，请优先: uv sync
 aiogram>=3.0.0
-
-# 环境变量
-python-dotenv
-
-# 时区处理
-pytz
-
-# 数据库
-aiosqlite
-peewee
-
-# 模型配置
-PyYAML>=6.0
-
-# AI APIs
-google-generativeai
-openai
-
-# 图像处理
-Pillow
-
-# 音频处理
-pydub
-edge-tts
+aiohttp>=3.9.0
+aiosqlite>=0.20.0
+edge-tts>=6.1.0
+google-generativeai>=0.8.0
+google-genai>=1.0.0
+openai>=2.0.0
+peewee>=3.17.0
+pillow>=10.0.0
+pydub>=0.25.0
+python-dotenv>=1.0.0
+pytz>=2024.1
+pyyaml>=6.0
+jieba>=0.42.0

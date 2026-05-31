@@ -9,9 +9,16 @@ from aiogram.types import Message
 
 from config.group_admin_help import GROUP_ADMIN_HELP_HTML
 from config.settings import bot
-
-# 导入群组管理模块
 from services.group_admin import group_admin
+from utils.command_parse import split_command, trailing_reason
+from utils.telegram_admin import (
+    ensure_group_admin_db,
+    format_target_label,
+    require_bot_admin,
+    require_group_admin,
+    resolve_command_target,
+    resolve_user_target,
+)
 
 router = Router()
 
@@ -24,46 +31,115 @@ async def group_help_command(message: Message):
     await message.answer(GROUP_ADMIN_HELP_HTML, parse_mode="HTML", disable_web_page_preview=True)
 
 
+
 @router.message(F.text.startswith("/ban"))
 async def ban_user_command(message: Message):
-    """封禁用户命令"""
+    """封禁用户命令：支持回复 / user_id / @username，并连带封禁机器人背后的真人。"""
     chat_id = message.chat.id
     user_id = message.from_user.id
-    
+
     if message.chat.type not in ["group", "supergroup"]:
         return
-    
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
-    
-    target_user = None
+
+    if not await require_bot_admin(
+        bot,
+        group_admin,
+        message,
+        deny_text="❌ 机器人不是群管理员，无法封禁。请先授予机器人「封禁用户」权限。",
+    ):
+        return
+
+    await ensure_group_admin_db(group_admin)
+
+    _cmd, parts = split_command(message.text)
+    target_id = None
+    target_user = None  # aiogram User，可能为 None（仅拿到 id 时）
+
     if message.reply_to_message:
         target_user = message.reply_to_message.from_user
-    elif message.text:
-        parts = message.text.split()
-        if len(parts) > 1:
-            await message.reply("⚠️ 请回复要封禁的用户消息，或使用 /ban [回复消息]")
+        target_id = target_user.id if target_user else None
+        # 回复场景：命令后所有内容均视为原因
+        reason = trailing_reason(parts) or "管理员封禁"
+    elif parts:
+        target_id, target_user, err = await resolve_user_target(
+            bot, chat_id, parts[0]
+        )
+        if err:
+            await message.reply(err)
             return
-    
-    if not target_user:
-        await message.reply("⚠️ 请回复要封禁的用户消息")
+        reason = trailing_reason(parts, skip_first=1) or "管理员封禁"
+    else:
+        await message.reply(
+            "⚠️ 请回复要封禁的用户消息，或使用：\n"
+            "<code>/ban user_id [原因]</code>\n"
+            "<code>/ban @username [原因]</code>"
+        )
         return
-    
-    if target_user.id == user_id:
+
+    if target_id is None:
+        await message.reply("⚠️ 未能确定封禁目标，请回复该用户消息或使用数字 user_id。")
+        return
+
+    if target_id == user_id:
         await message.reply("❌ 不能封禁自己")
         return
-    
-    reason = " ".join(message.text.split()[2:]) if len(message.text.split()) > 2 else "管理员封禁"
-    success = await group_admin.ban_user(bot, chat_id, target_user.id, reason, user_id)
-    
-    if success:
-        await message.reply(f"✅ 用户 @{target_user.username or target_user.first_name} 已被封禁\n原因: {reason}")
+
+    if await group_admin.is_admin(bot, chat_id, target_id):
+        await message.reply("❌ 不能封禁群管理员（请先取消其管理员身份）")
+        return
+
+    banned_labels: list[str] = []
+    failed_labels: list[str] = []
+    extra_notes: list[str] = []
+
+    target_label = format_target_label(target_user, target_id)
+    if await group_admin.ban_user(bot, chat_id, target_id, reason, banned_by=user_id):
+        banned_labels.append(target_label)
     else:
-        await message.reply("❌ 封禁失败，请确保机器人有管理员权限")
+        failed_labels.append(target_label)
+
+    # 目标是机器人（或存在访客机器人绑定）→ 连带封禁背后的真人召唤者
+    is_bot_target = bool(target_user and target_user.is_bot)
+    binding = await group_admin.lookup_guest_bot_caller(chat_id, target_id)
+    if is_bot_target or binding:
+        if binding:
+            caller_id, caller_name = binding
+            caller_at = (
+                f"@{caller_name} "
+                if caller_name and not str(caller_name).isdigit()
+                else ""
+            )
+            human_label = f"👤 真人召唤者 {caller_at}（<code>{caller_id}</code>）"
+            if caller_id == user_id:
+                extra_notes.append("（该机器人绑定的召唤者为操作者本人，未封禁。）")
+            elif await group_admin.is_admin(bot, chat_id, caller_id):
+                extra_notes.append(f"⚠️ {human_label} 为群管理员，未封禁。")
+            else:
+                if await group_admin.ban_user(
+                    bot, chat_id, caller_id, f"{reason}（机器人背后的真人）", banned_by=user_id
+                ):
+                    banned_labels.append(human_label)
+                else:
+                    failed_labels.append(human_label)
+        elif is_bot_target:
+            extra_notes.append("（该机器人未绑定真人召唤者，仅封禁机器人本身。）")
+
+    if not banned_labels and failed_labels:
+        await message.reply(
+            "❌ 封禁失败，请确保机器人拥有「封禁用户」权限。\n"
+            "对象：\n" + "\n".join(f"• {l}" for l in failed_labels)
+        )
+        return
+
+    lines = [f"✅ 封禁完成\n原因：{reason}", "已封禁：\n" + "\n".join(f"• {l}" for l in banned_labels)]
+    if failed_labels:
+        lines.append("封禁失败（请检查权限）：\n" + "\n".join(f"• {l}" for l in failed_labels))
+    if extra_notes:
+        lines.append("\n".join(extra_notes))
+    await message.reply("\n\n".join(lines))
 
 
 @router.message(F.text.startswith("/unban"))
@@ -75,12 +151,10 @@ async def unban_user_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -107,12 +181,10 @@ async def kick_user_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -126,7 +198,8 @@ async def kick_user_command(message: Message):
         await message.reply("❌ 不能踢出自己")
         return
     
-    reason = " ".join(message.text.split()[2:]) if len(message.text.split()) > 2 else "管理员踢出"
+    _cmd, parts = split_command(message.text)
+    reason = trailing_reason(parts) or "管理员踢出"
     success = await group_admin.kick_user(bot, chat_id, target_user.id, reason)
     
     if success:
@@ -144,12 +217,10 @@ async def warn_user_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -159,7 +230,8 @@ async def warn_user_command(message: Message):
         await message.reply("⚠️ 请回复要警告的用户消息")
         return
     
-    reason = " ".join(message.text.split()[2:]) if len(message.text.split()) > 2 else "管理员警告"
+    _cmd, parts = split_command(message.text)
+    reason = trailing_reason(parts) or "管理员警告"
     warning_count = await group_admin.warn_user(bot, chat_id, target_user.id, reason)
     
     await message.reply(
@@ -177,12 +249,10 @@ async def mute_user_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -210,6 +280,53 @@ async def mute_user_command(message: Message):
         await message.reply("❌ 禁言失败")
 
 
+@router.message(F.text.startswith("/unmute"))
+async def unmute_user_command(message: Message):
+    """解除禁言：回复目标消息，或 /unmute <user_id|@username>。对机器人同样适用。"""
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+
+    if message.chat.type not in ["group", "supergroup"]:
+        return
+
+    if not await require_group_admin(bot, group_admin, message):
+        return
+
+    if not await require_bot_admin(
+        bot,
+        group_admin,
+        message,
+        deny_text="❌ 机器人不是群管理员，无法解除禁言。请先授予「封禁用户」权限。",
+    ):
+        return
+
+    _cmd, parts = split_command(message.text)
+    target_id, _user, err = await resolve_command_target(
+        bot, message, parts[0] if parts else None
+    )
+    if err:
+        await message.reply(err)
+        return
+    if target_id is None:
+        await message.reply(
+            "⚠️ 请回复要解除禁言的用户/机器人消息，或使用：\n"
+            "<code>/unmute user_id</code> / <code>/unmute @username</code>"
+        )
+        return
+
+    success = await group_admin.unmute_user(bot, chat_id, target_id)
+    if success:
+        # 若为机器人管控自动禁言的记录，标记为已结束
+        try:
+            from services.group_admin.bot_guard import bot_guard
+            await bot_guard.cancel_pending(chat_id, target_id, status="cleared")
+        except Exception:
+            pass
+        await message.reply(f"🔊 已解除 <code>{target_id}</code> 的禁言。")
+    else:
+        await message.reply("❌ 解除禁言失败")
+
+
 @router.message(F.text.startswith("/del"))
 async def delete_message_command(message: Message):
     """删除消息命令"""
@@ -219,10 +336,9 @@ async def delete_message_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
+
     if message.reply_to_message:
         success = await group_admin.delete_message(bot, chat_id, message.reply_to_message.message_id)
         if success:
@@ -242,19 +358,16 @@ async def violation_stats_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
+
+    await ensure_group_admin_db(group_admin)
     
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
-    
+    _cmd, parts = split_command(message.text)
     days = 7
-    parts = message.text.split()
-    if len(parts) > 1:
+    if parts:
         try:
-            days = int(parts[1])
-            days = max(1, min(days, 30))
+            days = max(1, min(int(parts[0]), 30))
         except ValueError:
             pass
     
@@ -277,21 +390,18 @@ async def listspam_command(message: Message):
     from services.group_admin.bayes_spam import spam_log
 
     chat_id = message.chat.id
-    user_id = message.from_user.id
 
     if message.chat.type not in ("group", "supergroup"):
         return
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+    await ensure_group_admin_db(group_admin)
 
+    _cmd, parts = split_command(message.text)
     limit = 10
-    parts = (message.text or "").split()
-    if len(parts) > 1:
+    if parts:
         try:
-            limit = max(1, min(int(parts[1]), 30))
+            limit = max(1, min(int(parts[0]), 30))
         except ValueError:
             pass
 
@@ -319,15 +429,12 @@ async def listspam_command(message: Message):
 async def listbanuser_command(message: Message):
     """查看封禁列表（bayes_spam_sniper /listbanuser）。"""
     chat_id = message.chat.id
-    user_id = message.from_user.id
 
     if message.chat.type not in ("group", "supergroup"):
         return
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+    await ensure_group_admin_db(group_admin)
 
     banned = await group_admin.list_banned_users(chat_id)
     if not banned:
@@ -362,12 +469,10 @@ async def ignore_user_command(message: Message):
         await message.reply("⚠️ 该命令仅支持在群组中使用。")
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -408,12 +513,10 @@ async def unignore_user_command(message: Message):
         await message.reply("⚠️ 该命令仅支持在群组中使用。")
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     target_user = None
     if message.reply_to_message:
@@ -449,12 +552,10 @@ async def ignore_list_command(message: Message):
         await message.reply("⚠️ 该命令仅支持在群组中使用。")
         return
     
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+
+    await ensure_group_admin_db(group_admin)
     
     ignored_users = await group_admin.list_ignored_users(chat_id)
     
@@ -493,15 +594,13 @@ async def markspam_command(message: Message):
 
     if message.chat.type not in ("group", "supergroup"):
         return
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
     if not message.reply_to_message:
         await message.reply("⚠️ 请回复要标记为广告的消息")
         return
 
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+    await ensure_group_admin_db(group_admin)
 
     target = message.reply_to_message
     body = (target.text or target.caption or "").strip()
@@ -563,15 +662,23 @@ async def markspam_command(message: Message):
                 ban_notes.append(bot_note)
     elif target.from_user:
         fu = target.from_user
-        await group_admin.ban_user(
-            bot, chat_id, fu.id, "管理员 /markspam", banned_by=user_id
-        )
         name = fu.username or fu.first_name or str(fu.id)
         if fu.is_bot:
+            bot_note = await group_admin._remove_associated_spam_bot(
+                bot,
+                chat_id,
+                fu.id,
+                "管理员 /markspam",
+                use_ban=True,
+            )
             ban_notes.append(
                 f"机器人 @{name}（<code>{fu.id}</code>，未绑定真人）"
+                + (f"；{bot_note}" if bot_note else "")
             )
         else:
+            await group_admin.ban_user(
+                bot, chat_id, fu.id, "管理员 /markspam", banned_by=user_id
+            )
             ban_notes.append(f"@{name}（<code>{fu.id}</code>）")
 
     await group_admin.delete_message(bot, chat_id, target.message_id)
@@ -597,16 +704,14 @@ async def markham_command(message: Message):
 
     if message.chat.type not in ("group", "supergroup"):
         return
-    if not await group_admin.is_admin(bot, chat_id, user_id):
-        await message.reply("❌ 您没有管理员权限")
+    if not await require_group_admin(bot, group_admin, message):
         return
-    if not group_admin.async_init_done:
-        await group_admin.init_db()
+    await ensure_group_admin_db(group_admin)
 
-    parts = (message.text or "").split()
+    _cmd, parts = split_command(message.text)
     body: str | None = None
-    if len(parts) >= 2 and parts[1].isdigit():
-        body = await spam_log.mark_log_as_ham(int(parts[1]), chat_id)
+    if len(parts) >= 1 and parts[0].isdigit():
+        body = await spam_log.mark_log_as_ham(int(parts[0]), chat_id)
         if not body:
             await message.reply("⚠️ 未找到该编号记录，请先 /listspam 查看编号")
             return
@@ -639,8 +744,7 @@ async def feedspam_command(message: Message):
         return
 
     try:
-        if not group_admin.async_init_done:
-            await group_admin.init_db()
+        await ensure_group_admin_db(group_admin)
 
         text = parts[1].strip()
         scope_chat = chat_id if message.chat.type in ("group", "supergroup") else None

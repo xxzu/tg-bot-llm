@@ -10,20 +10,26 @@ from pathlib import Path
 from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
+from config.performance import THROTTLE_SPIN_SEC
 from config.settings import bot
 from handlers import router
-from models.database import init_db
+from middleware.message_cache import MessageCacheMiddleware
+from middleware.throttling import ThrottlingMiddleware
+from services.db_init import init_all_databases
 from services.http_session import close_http_session
 from utils.bot_cache import warm_bot_cache
 from utils.db_pool import batch_writer
 
 # 导入群组管理模块
 from services.group_admin import group_admin
+from services.group_admin.bot_guard import bot_guard
 
 
 async def start_bot():
     """初始化并启动 Bot"""
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.middleware(ThrottlingMiddleware(spin=THROTTLE_SPIN_SEC))
+    dp.message.middleware(MessageCacheMiddleware())
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
     return dp
@@ -32,15 +38,13 @@ async def start_bot():
 async def main():
     """主函数"""
     try:
-        # 初始化用户数据库表
-        await init_db()
-        
-        # 初始化群组管理数据库
-        await group_admin.init_db()
+        await init_all_databases()
 
         await warm_bot_cache(bot)
 
         dp = await start_bot()
+        # 重启安全：重新装载未决的机器人入群检查计时器
+        await bot_guard.rearm_pending(bot)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except Exception as e:
         logging.exception(f"An error occurred: {e}")

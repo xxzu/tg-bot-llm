@@ -23,6 +23,7 @@ class IncomingChatContext:
     is_reply_to_bot: bool
     is_mention: bool
     has_wake_word: bool
+    is_follow_up: bool = False
 
 
 @dataclass

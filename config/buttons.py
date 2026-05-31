@@ -5,6 +5,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config.nvidia_models import NVIDIA_MODEL_BUTTONS
 
+# 兼容旧引用：扁平的 (label, callback_data) 列表
 BUTTONS_ALL = [
     ("📋 功能列表", "feature_list"),
     ("🛡️ 管理命令", "admin_commands"),
@@ -27,7 +28,33 @@ inline_buttons = [
     InlineKeyboardButton(text=text, callback_data=data) for text, data in BUTTONS_ALL
 ]
 
-keyboard = InlineKeyboardMarkup(inline_keyboard=[[button] for button in inline_buttons])
+# 分组排版的主菜单：每行 1-2 个按钮，emoji + 分区，更现代美观。
+# callback_data 与既有回调处理器保持一致，未新增无 handler 的按钮。
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+MENU_LAYOUT = [
+    # 帮助 / 说明
+    [("📋 功能列表", "feature_list"), ("🛡️ 管理命令", "admin_commands")],
+    # 模型切换
+    [("✨ Gemini 3 Pro", "gemini_3_pro"), ("⚡ Gemini 2.0 Flash", "gemini_2_flash")],
+    [("🧠 Gemini 1.5 Pro", "gemini_1_5_pro")],
+    [("🚀 NVIDIA 模型", "nvidia_models"), ("🌐 OpenRouter 模型", "openrouter_models")],
+    # 对话管理
+    [("🗒 显示上下文", "context"), ("🧹 清除上下文", "clear")],
+    # 系统角色 / 人设
+    [("🎭 设定系统角色", "change_value"), ("🗑 移除系统角色", "delete_value")],
+    # 语音
+    [("🔊 启用语音回复", "voice_answer_add"), ("🔇 禁用语音回复", "voice_answer_del")],
+    [("🎙️ 选择音色", "voice_select")],
+    # 信息
+    [("ℹ️ 机器人信息", "info")],
+]
+
+keyboard = InlineKeyboardMarkup(
+    inline_keyboard=[[_btn(text, data) for text, data in row] for row in MENU_LAYOUT]
+)
 
 pic_buttons = [
     ("SD", "set_sd"),

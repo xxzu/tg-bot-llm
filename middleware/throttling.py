@@ -21,10 +21,20 @@ class ThrottlingMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict,
     ):
+        # 仅对显式声明了 throttling_key 标志的处理器限流，
+        # 避免误伤正常的连续命令调用。
+        throttling_key = None
+        wrapped = data.get("handler")
+        if wrapped is not None and getattr(wrapped, "flags", None):
+            throttling_key = wrapped.flags.get("throttling_key")
+        if throttling_key is None:
+            return await handler(event, data)
+
         user_id = event.from_user.id if hasattr(event, "from_user") else None
         if user_id:
+            key = (throttling_key, user_id)
             current_time = time.time()
-            if current_time - self.last_time[user_id] < self.spin:
+            if current_time - self.last_time[key] < self.spin:
                 return
-            self.last_time[user_id] = current_time
+            self.last_time[key] = current_time
         return await handler(event, data)

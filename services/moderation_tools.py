@@ -19,6 +19,7 @@ __all__ = [
     "build_tools_system_addon",
     "execute_tool",
     "should_use_group_tools",
+    "should_use_group_tools_async",
 ]
 
 OPENAI_MODERATION_TOOLS: List[dict] = [
@@ -44,18 +45,22 @@ OPENAI_MODERATION_TOOLS: List[dict] = [
         "function": {
             "name": "telegram_moderate",
             "description": (
-                "对当前会话上下文中「用户引用的那条消息」的作者执行群管。"
-                "无引用消息时不可调用。不要对群管理员或其他机器人调用。"
+                "对群成员执行群管。优先处置当前会话中引用消息的作者；"
+                "若没有引用消息，可传 target_user_id。不要对群管理员或其他机器人调用。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["mute", "ban", "kick", "warn", "del"],
+                        "enum": ["mute", "unmute", "ban", "unban", "kick", "warn", "del"],
                     },
                     "reason": {"type": "string"},
                     "hours": {"type": "integer"},
+                    "target_user_id": {
+                        "type": "integer",
+                        "description": "可选；无引用消息时指定处置目标 user_id",
+                    },
                 },
                 "required": ["action"],
             },
@@ -90,10 +95,19 @@ def build_tools_system_addon(ctx: ModerationToolContext) -> str:
         if ctx.reply_text:
             lines.append(f"引用正文摘要: {ctx.reply_text[:500]}")
     else:
-        lines.append("当前无引用消息：仅可闲聊或建议管理员「回复违规消息后再 @ 你」。")
+        lines.append("当前无引用消息：可传 target_user_id 执法；或建议管理员「回复违规消息后再 @ 你」。")
     lines.append(
         "流程建议：明显广告/垃圾时先 check_message_violation(引用正文)，"
         "再 telegram_moderate；处置后用 1～3 句中文向群里说明，勿暴露工具名。"
+    )
+    lines.append(
+        "动作映射：封禁->ban，踢出->kick，禁言->mute，解封->unban，解除禁言->unmute，警告->warn，删消息->del。"
+    )
+    lines.append(
+        "用户明确要求封禁/禁言/踢出/解封时，不要只文字答应，应调用 telegram_moderate。"
+    )
+    lines.append(
+        "若无引用消息，可传 target_user_id；也可先 search_group_history 获取 user_id 再处置。"
     )
     if not ctx.requester_is_admin:
         lines.append("操作者非群管：仅当 check 命中违规类型时才可 telegram_moderate。")
@@ -139,9 +153,17 @@ async def execute_tool(
             )
 
         if name == "telegram_moderate":
-            if not ctx.reply_target_user_id:
+            target_user_id = ctx.reply_target_user_id
+            if not target_user_id:
+                raw_target = arguments.get("target_user_id")
+                if raw_target not in (None, ""):
+                    try:
+                        target_user_id = int(raw_target)
+                    except (TypeError, ValueError):
+                        target_user_id = None
+            if not target_user_id:
                 return json.dumps(
-                    {"ok": False, "message": "无引用消息，无法确定处置对象"},
+                    {"ok": False, "message": "无引用消息且未提供 target_user_id，无法确定处置对象"},
                     ensure_ascii=False,
                 )
             action = str(arguments.get("action", "")).lower()
@@ -155,7 +177,7 @@ async def execute_tool(
             out = await port.execute_moderation(
                 ctx.chat_id,
                 action,
-                ctx.reply_target_user_id,
+                target_user_id,
                 message_id=ctx.reply_message_id if action == "del" else None,
                 hours=hours,
                 reason=reason,
@@ -182,3 +204,12 @@ def should_use_group_tools(chat_type: str, model_spec) -> bool:
     if model_spec is None:
         return False
     return model_spec.supports("tools")
+
+
+async def should_use_group_tools_async(chat_type: str, model_spec, chat_id: int) -> bool:
+    from config.performance import GROUP_MOD_TOOLS_ENABLED
+    from models.group_config import is_ai_mod_tools_enabled
+
+    if not should_use_group_tools(chat_type, model_spec):
+        return False
+    return await is_ai_mod_tools_enabled(chat_id)

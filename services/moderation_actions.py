@@ -15,7 +15,7 @@ from services.group_admin import group_admin
 logger = logging.getLogger(__name__)
 
 MOD_PATTERN = re.compile(
-    r"@@MOD:(mute|ban|kick|warn|del)(?:\|([^@]*?))?@@",
+    r"@@MOD:(mute|unmute|ban|unban|kick|warn|del)(?:[:|]([^@]*?))?@@",
     re.IGNORECASE,
 )
 
