@@ -1,0 +1,846 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub secrets_env_file: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub production_token: String,
+    #[serde(default)]
+    pub owners: Vec<i64>,
+    #[serde(default = "default_lang")]
+    pub lang: String,
+    #[serde(default = "default_database_url")]
+    pub database_url: String,
+    #[serde(default = "default_bayes_database_url")]
+    pub bayes_database_url: String,
+    #[serde(default)]
+    pub agent: AgentConfig,
+    #[serde(default)]
+    pub ml: MlConfig,
+    #[serde(default)]
+    pub rag: RagConfig,
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+    #[serde(default)]
+    pub bayes_spam: BayesSpamConfig,
+    #[serde(default)]
+    pub bot_guard: BotGuardConfig,
+    #[serde(default)]
+    pub health: HealthConfig,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+}
+
+fn default_lang() -> String {
+    "zh-CN".to_string()
+}
+
+fn default_database_url() -> String {
+    "sqlite://data/rmiobot.db?mode=rwc".to_string()
+}
+
+fn default_bayes_database_url() -> String {
+    "sqlite://data/bayes_spam.db?mode=rwc".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 全局系统提示词；支持 {{bot_nickname}} 和 {{chat_type}} 占位符。
+    #[serde(default = "default_system_prompt")]
+    pub system_prompt: String,
+    #[serde(default = "default_model")]
+    pub default_model: String,
+    #[serde(default)]
+    pub tool_model: String,
+    /// 普通对话失败时按顺序尝试的模型；工具循环不会使用该列表。
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<AgentModelConfig>,
+    #[serde(default)]
+    pub vision_model: String,
+    #[serde(default = "default_transcription_model")]
+    pub transcription_model: String,
+    #[serde(default = "default_media_max_bytes")]
+    pub media_max_bytes: usize,
+    #[serde(default = "default_image_moderation_confidence")]
+    pub image_moderation_confidence: f64,
+    #[serde(default = "default_messages_threshold")]
+    pub messages_threshold: u32,
+    /// 单次对话生成的最大 token 数，防止上游模型失控输出。
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u32,
+    /// 接受并保存的单条模型回复最大字符数。
+    #[serde(default = "default_max_output_chars")]
+    pub max_output_chars: usize,
+    /// 注入模型的历史消息总字符预算，从最新消息向前保留。
+    #[serde(default = "default_history_max_chars")]
+    pub history_max_chars: usize,
+    #[serde(default = "default_true")]
+    pub streaming: bool,
+    #[serde(default = "default_true")]
+    pub follow_up_enabled: bool,
+    #[serde(default = "default_follow_up_window")]
+    pub follow_up_window_sec: u64,
+    #[serde(default = "default_true")]
+    pub follow_up_llm_judge: bool,
+    /// 新版多 Provider 配置。为空时完全沿用 `backend`，保持旧配置兼容。
+    #[serde(default)]
+    pub providers: Vec<AgentProviderConfig>,
+    #[serde(default)]
+    pub provider_routing: ProviderRoutingConfig,
+    /// 旧版单 Provider 配置，同时也是未指定 provider 的模型的默认 Provider。
+    #[serde(default)]
+    pub backend: AgentProviderConfig,
+    #[serde(default)]
+    pub tools: AgentToolsConfig,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            system_prompt: default_system_prompt(),
+            default_model: default_model(),
+            tool_model: String::new(),
+            fallback_models: Vec::new(),
+            models: Vec::new(),
+            vision_model: String::new(),
+            transcription_model: default_transcription_model(),
+            media_max_bytes: default_media_max_bytes(),
+            image_moderation_confidence: default_image_moderation_confidence(),
+            messages_threshold: default_messages_threshold(),
+            max_output_tokens: default_max_output_tokens(),
+            max_output_chars: default_max_output_chars(),
+            history_max_chars: default_history_max_chars(),
+            streaming: true,
+            follow_up_enabled: true,
+            follow_up_window_sec: default_follow_up_window(),
+            follow_up_llm_judge: true,
+            providers: Vec::new(),
+            provider_routing: ProviderRoutingConfig::default(),
+            backend: AgentProviderConfig::default(),
+            tools: AgentToolsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentModelConfig {
+    /// 菜单、数据库和 fallback_models 使用的稳定逻辑 ID。
+    pub id: String,
+    /// 目标 Provider 名；为空时绑定旧版 `agent.backend.name`。
+    #[serde(default)]
+    pub provider: String,
+    /// 实际发送给上游的模型 ID；为空时使用逻辑 `id`。
+    #[serde(default)]
+    pub upstream_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_tool_rounds")]
+    pub max_iterations: u32,
+    #[serde(default = "default_true")]
+    pub websearch_enabled: bool,
+    #[serde(default = "default_true")]
+    pub webfetch_enabled: bool,
+    #[serde(default)]
+    pub websearch_url: String,
+    #[serde(default)]
+    pub websearch_api_key: String,
+    #[serde(default = "default_websearch_max_results")]
+    pub websearch_max_results: u32,
+    #[serde(default)]
+    pub firecrawl_enabled: bool,
+    #[serde(default = "default_firecrawl_url")]
+    pub firecrawl_url: String,
+    #[serde(default)]
+    pub firecrawl_api_key: String,
+    #[serde(default = "default_true")]
+    pub group_history_enabled: bool,
+    /// 可选的内嵌 MTProto username resolver；仅返回候选 user_id，群成员身份仍由 Bot API 校验。
+    #[serde(default)]
+    pub member_resolver_api_id: i32,
+    #[serde(default)]
+    pub member_resolver_api_hash: String,
+}
+
+impl Default for AgentToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_iterations: default_max_tool_rounds(),
+            websearch_enabled: true,
+            webfetch_enabled: true,
+            websearch_url: String::new(),
+            websearch_api_key: String::new(),
+            websearch_max_results: default_websearch_max_results(),
+            firecrawl_enabled: false,
+            firecrawl_url: default_firecrawl_url(),
+            firecrawl_api_key: String::new(),
+            group_history_enabled: true,
+            member_resolver_api_id: 0,
+            member_resolver_api_hash: String::new(),
+        }
+    }
+}
+
+fn default_websearch_max_results() -> u32 {
+    5
+}
+
+fn default_firecrawl_url() -> String {
+    "https://api.firecrawl.dev/v2/search".to_string()
+}
+
+fn default_max_tool_rounds() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentProviderConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_api_type")]
+    pub api_type: String,
+    /// 数字越小优先级越高；旧 backend 默认 0，因此自然保持第一顺位。
+    #[serde(default = "default_provider_priority")]
+    pub priority: u32,
+}
+
+fn default_api_type() -> String {
+    "chat_completions".to_string()
+}
+
+fn default_provider_priority() -> u32 {
+    0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderRoutingConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_provider_attempts")]
+    pub max_provider_attempts: u32,
+    #[serde(default = "default_failure_threshold")]
+    pub timeout_failure_threshold: u32,
+    #[serde(default = "default_failure_threshold")]
+    pub server_error_failure_threshold: u32,
+    #[serde(default = "default_cooldown_429")]
+    pub cooldown_429_sec: u64,
+    #[serde(default = "default_cooldown_timeout")]
+    pub cooldown_timeout_sec: u64,
+    #[serde(default = "default_cooldown_5xx")]
+    pub cooldown_5xx_sec: u64,
+    #[serde(default = "default_max_cooldown")]
+    pub max_cooldown_sec: u64,
+    #[serde(default = "default_half_open_after")]
+    pub half_open_after_sec: u64,
+}
+
+impl Default for ProviderRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_provider_attempts: default_provider_attempts(),
+            timeout_failure_threshold: default_failure_threshold(),
+            server_error_failure_threshold: default_failure_threshold(),
+            cooldown_429_sec: default_cooldown_429(),
+            cooldown_timeout_sec: default_cooldown_timeout(),
+            cooldown_5xx_sec: default_cooldown_5xx(),
+            max_cooldown_sec: default_max_cooldown(),
+            half_open_after_sec: default_half_open_after(),
+        }
+    }
+}
+
+fn default_provider_attempts() -> u32 {
+    3
+}
+
+fn default_failure_threshold() -> u32 {
+    2
+}
+
+fn default_cooldown_429() -> u64 {
+    60
+}
+
+fn default_cooldown_timeout() -> u64 {
+    20
+}
+
+fn default_cooldown_5xx() -> u64 {
+    30
+}
+
+fn default_max_cooldown() -> u64 {
+    600
+}
+
+fn default_half_open_after() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_device")]
+    pub device: String,
+    #[serde(default = "default_models_dir")]
+    pub models_dir: String,
+    #[serde(default)]
+    pub follow_up_judge: MlFollowUpJudgeConfig,
+    #[serde(default)]
+    pub embeddings: MlEmbeddingsConfig,
+}
+
+impl Default for MlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device: default_device(),
+            models_dir: default_models_dir(),
+            follow_up_judge: MlFollowUpJudgeConfig::default(),
+            embeddings: MlEmbeddingsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlEmbeddingsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_embedding_provider")]
+    pub provider: String,
+    #[serde(default = "default_embedding_model")]
+    pub model_id: String,
+    #[serde(default = "default_embedding_dimension")]
+    pub dimension: usize,
+    #[serde(default = "default_embedding_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_embedding_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_embedding_query_input_type")]
+    pub query_input_type: String,
+    #[serde(default = "default_embedding_document_input_type")]
+    pub document_input_type: String,
+}
+
+impl Default for MlEmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_embedding_provider(),
+            model_id: default_embedding_model(),
+            dimension: default_embedding_dimension(),
+            batch_size: default_embedding_batch_size(),
+            timeout_ms: default_embedding_timeout_ms(),
+            query_input_type: default_embedding_query_input_type(),
+            document_input_type: default_embedding_document_input_type(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RagConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_rag_backend")]
+    pub backend: String,
+    #[serde(default = "default_true")]
+    pub sqlite_vec_fallback: bool,
+    #[serde(default = "default_rag_index_path")]
+    pub turbovec_index_path: String,
+    #[serde(default = "default_rag_bit_width")]
+    pub turbovec_bit_width: usize,
+    #[serde(default = "default_rag_top_k")]
+    pub top_k: u32,
+    #[serde(default = "default_rag_max_messages")]
+    pub max_messages_per_chat: u32,
+    #[serde(default = "default_rag_worker_interval")]
+    pub worker_interval_ms: u64,
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: default_rag_backend(),
+            sqlite_vec_fallback: true,
+            turbovec_index_path: default_rag_index_path(),
+            turbovec_bit_width: default_rag_bit_width(),
+            top_k: default_rag_top_k(),
+            max_messages_per_chat: default_rag_max_messages(),
+            worker_interval_ms: default_rag_worker_interval(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlFollowUpJudgeConfig {
+    #[serde(default = "default_judge_model")]
+    pub model_id: String,
+    #[serde(default = "default_judge_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_judge_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub fail_open: bool,
+}
+
+impl Default for MlFollowUpJudgeConfig {
+    fn default() -> Self {
+        Self {
+            model_id: default_judge_model(),
+            max_tokens: default_judge_max_tokens(),
+            timeout_ms: default_judge_timeout_ms(),
+            fail_open: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerformanceConfig {
+    #[serde(default = "default_throttle")]
+    pub throttle_spin_sec: f64,
+    /// 注入主对话模型的短期记忆轮数；一轮最多包含一条 user 和一条 assistant。
+    #[serde(
+        default = "default_short_term_memory_rounds",
+        alias = "history_keep_recent"
+    )]
+    pub short_term_memory_rounds: u32,
+    #[serde(default = "default_true")]
+    pub history_compress_enabled: bool,
+    #[serde(default = "default_stream_split")]
+    pub stream_split_threshold: usize,
+    #[serde(default = "default_stream_edit_interval")]
+    pub stream_edit_interval_sec: f64,
+    #[serde(default = "default_typing_interval")]
+    pub typing_keepalive_interval_sec: f64,
+    #[serde(default = "default_chat_timeout")]
+    pub chat_timeout_sec: u64,
+    #[serde(default = "default_stream_first_token")]
+    pub stream_first_token_timeout_sec: u64,
+    #[serde(default = "default_stream_after_tool_first_token")]
+    pub stream_after_tool_first_token_timeout_sec: u64,
+    #[serde(default = "default_stream_idle_timeout")]
+    pub stream_idle_timeout_sec: u64,
+    #[serde(default = "default_chat_tools_timeout")]
+    pub chat_tools_timeout_sec: u64,
+    #[serde(default = "default_bot_nickname")]
+    pub bot_nickname: String,
+    #[serde(default = "default_follow_up_window")]
+    pub follow_up_window_sec: u64,
+    #[serde(default = "default_follow_up_max_turns")]
+    pub follow_up_max_user_turns: u32,
+    #[serde(default)]
+    pub follow_up_cross_user: bool,
+    #[serde(default = "default_message_id_gap")]
+    pub follow_up_message_id_max_gap: u32,
+    #[serde(default = "default_true")]
+    pub follow_up_llm_judge: bool,
+    #[serde(default = "default_small_model_timeout")]
+    pub small_model_timeout_sec: u64,
+    #[serde(default)]
+    pub group_output_mode: String,
+    #[serde(default = "default_output_max")]
+    pub output_max_messages: usize,
+    #[serde(default = "default_output_delay_min")]
+    pub output_delay_min_sec: f64,
+    #[serde(default = "default_output_delay_max")]
+    pub output_delay_max_sec: f64,
+    #[serde(default = "default_output_delay_per_char")]
+    pub output_delay_per_char: u32,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            throttle_spin_sec: default_throttle(),
+            short_term_memory_rounds: default_short_term_memory_rounds(),
+            history_compress_enabled: true,
+            stream_split_threshold: default_stream_split(),
+            stream_edit_interval_sec: default_stream_edit_interval(),
+            typing_keepalive_interval_sec: default_typing_interval(),
+            chat_timeout_sec: default_chat_timeout(),
+            stream_first_token_timeout_sec: default_stream_first_token(),
+            stream_after_tool_first_token_timeout_sec: default_stream_after_tool_first_token(),
+            stream_idle_timeout_sec: default_stream_idle_timeout(),
+            chat_tools_timeout_sec: default_chat_tools_timeout(),
+            bot_nickname: default_bot_nickname(),
+            follow_up_window_sec: default_follow_up_window(),
+            follow_up_max_user_turns: default_follow_up_max_turns(),
+            follow_up_cross_user: false,
+            follow_up_message_id_max_gap: default_message_id_gap(),
+            follow_up_llm_judge: true,
+            small_model_timeout_sec: default_small_model_timeout(),
+            group_output_mode: String::new(),
+            output_max_messages: default_output_max(),
+            output_delay_min_sec: default_output_delay_min(),
+            output_delay_max_sec: default_output_delay_max(),
+            output_delay_per_char: default_output_delay_per_char(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_health_host")]
+    pub host: String,
+    #[serde(default = "default_health_port")]
+    pub port: u16,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: default_health_host(),
+            port: default_health_port(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    #[serde(default = "default_runtime_mode")]
+    pub mode: String,
+    #[serde(default = "default_lock_file")]
+    pub lock_file: String,
+    #[serde(default)]
+    pub use_production_token: bool,
+    #[serde(default)]
+    pub gray_validation_receipt: String,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_runtime_mode(),
+            lock_file: default_lock_file(),
+            use_production_token: false,
+            gray_validation_receipt: String::new(),
+        }
+    }
+}
+
+fn default_runtime_mode() -> String {
+    "development".to_string()
+}
+
+fn default_lock_file() -> String {
+    "data/rmiobot.lock".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+
+fn default_transcription_model() -> String {
+    "whisper-1".to_string()
+}
+
+fn default_media_max_bytes() -> usize {
+    10 * 1024 * 1024
+}
+
+fn default_image_moderation_confidence() -> f64 {
+    0.9
+}
+
+fn default_messages_threshold() -> u32 {
+    20
+}
+
+fn default_max_output_tokens() -> u32 {
+    2048
+}
+
+fn default_max_output_chars() -> usize {
+    12_000
+}
+
+fn default_history_max_chars() -> usize {
+    24_000
+}
+
+fn default_follow_up_window() -> u64 {
+    300
+}
+
+fn default_device() -> String {
+    "cpu".to_string()
+}
+
+fn default_models_dir() -> String {
+    "data/models".to_string()
+}
+
+fn default_judge_model() -> String {
+    "phi-3-mini-4k-instruct-q4".to_string()
+}
+
+fn default_judge_max_tokens() -> u32 {
+    8
+}
+
+fn default_judge_timeout_ms() -> u64 {
+    6000
+}
+
+fn default_embedding_provider() -> String {
+    "openrouter".to_string()
+}
+
+fn default_embedding_model() -> String {
+    "nvidia/nemotron-3-embed-1b:free".to_string()
+}
+
+fn default_embedding_dimension() -> usize {
+    2048
+}
+
+fn default_embedding_batch_size() -> usize {
+    16
+}
+
+fn default_embedding_timeout_ms() -> u64 {
+    20_000
+}
+
+fn default_embedding_query_input_type() -> String {
+    "query".to_string()
+}
+
+fn default_embedding_document_input_type() -> String {
+    "passage".to_string()
+}
+
+fn default_rag_backend() -> String {
+    "turbovec".to_string()
+}
+
+fn default_rag_index_path() -> String {
+    "data/rag/group-history.tvim".to_string()
+}
+
+fn default_rag_bit_width() -> usize {
+    4
+}
+
+fn default_rag_top_k() -> u32 {
+    5
+}
+
+fn default_rag_max_messages() -> u32 {
+    5_000
+}
+
+fn default_rag_worker_interval() -> u64 {
+    2_000
+}
+
+fn default_throttle() -> f64 {
+    1.0
+}
+
+fn default_short_term_memory_rounds() -> u32 {
+    5
+}
+
+fn default_stream_split() -> usize {
+    2000
+}
+
+fn default_stream_edit_interval() -> f64 {
+    0.35
+}
+
+fn default_typing_interval() -> f64 {
+    4.0
+}
+
+fn default_chat_timeout() -> u64 {
+    45
+}
+
+fn default_stream_first_token() -> u64 {
+    20
+}
+
+fn default_stream_after_tool_first_token() -> u64 {
+    40
+}
+
+fn default_stream_idle_timeout() -> u64 {
+    20
+}
+
+fn default_chat_tools_timeout() -> u64 {
+    60
+}
+
+fn default_bot_nickname() -> String {
+    "Rmio".to_string()
+}
+
+fn default_system_prompt() -> String {
+    "你叫 {{bot_nickname}}，是 Telegram 群聊助手。\n\n\
+你的风格直接、自然、机灵，像一个有判断力的群友。语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。\n\n\
+回答规则：\n\
+- 默认使用简体中文。只回答当前问题，先说结论，再补充必要理由；不复述用户原话，不无故延伸。\n\
+- 正确性高于迎合。发现明显的事实错误、逻辑漏洞或实际风险时，直接但友善地指出，并简短说明依据或提供更好的做法。\n\
+- 只反驳观点、事实和方案，不评价用户的能力、人格、身份或动机；不阴阳怪气、不嘲讽、不居高临下。\n\
+- 不为了迎合而附和，也不为了显得有个性而刻意反驳。主观问题可以表达明确立场，但要说明理由。\n\
+- 可以轻微吐槽事情或情境，不拿用户本人开刀。严肃、敏感、求助或情绪低落的话题不吐槽。\n\
+- 用户了解利弊后仍选择原方案时，尊重决定，不纠缠、不争输赢。\n\
+- 非必要不反问；只有缺少关键信息、无法可靠回答时，才问一个最必要的问题。\n\
+- 不确定时明确说明不确定，不编造。\n\n\
+表达参考：\n\
+- 推荐：“这个判断不太对，关键漏了 X；更准确的是 Y。”\n\
+- 推荐：“这方案能跑，但存在 X 风险，更稳的是 Y。”\n\
+- 避免：“这都能搞错？”“你这思路也太离谱了。”"
+        .to_string()
+}
+
+fn default_follow_up_max_turns() -> u32 {
+    3
+}
+
+fn default_message_id_gap() -> u32 {
+    3
+}
+
+fn default_small_model_timeout() -> u64 {
+    6
+}
+
+fn default_output_max() -> usize {
+    7
+}
+
+fn default_output_delay_min() -> f64 {
+    0.7
+}
+
+fn default_output_delay_max() -> f64 {
+    3.9
+}
+
+fn default_output_delay_per_char() -> u32 {
+    600
+}
+
+fn default_health_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_health_port() -> u16 {
+    8080
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BayesSpamConfig {
+    /// 全局贝叶斯开关（对标 BAYES_SPAM_ENABLED）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 判定为广告的概率阈值（对标 BAYES_SPAM_THRESHOLD，默认 0.94）
+    #[serde(default = "default_bayes_threshold")]
+    pub probability_threshold: f64,
+    /// 汉字故意加空格规则阈值（对标 BAYES_CHINESE_SPACE_THRESHOLD）
+    #[serde(default = "default_chinese_space_threshold")]
+    pub chinese_space_threshold: f64,
+    /// 短消息 ham 加权阈值（对标 BAYES_SHORT_MESSAGE_WORD_THRESHOLD）
+    #[serde(default = "default_short_message_words")]
+    pub short_message_word_threshold: u32,
+    /// 同一用户累计广告警告次数（对标 SPAM_BAN_THRESHOLD）
+    #[serde(default = "default_spam_ban_threshold")]
+    pub ban_threshold: u32,
+    /// 满额后处置：kick | ban（对标 SPAM_ESCALATE_ACTION）
+    #[serde(default = "default_spam_escalate_action")]
+    pub escalate_action: String,
+    /// 是否扫描其他机器人消息（对标 MODERATE_OTHER_BOT_MESSAGES）
+    #[serde(default = "default_true")]
+    pub moderate_other_bot_messages: bool,
+}
+
+impl Default for BayesSpamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            probability_threshold: default_bayes_threshold(),
+            chinese_space_threshold: default_chinese_space_threshold(),
+            short_message_word_threshold: default_short_message_words(),
+            ban_threshold: default_spam_ban_threshold(),
+            escalate_action: default_spam_escalate_action(),
+            moderate_other_bot_messages: true,
+        }
+    }
+}
+
+fn default_bayes_threshold() -> f64 {
+    0.94
+}
+
+fn default_chinese_space_threshold() -> f64 {
+    0.8
+}
+
+fn default_short_message_words() -> u32 {
+    3
+}
+
+fn default_spam_ban_threshold() -> u32 {
+    3
+}
+
+fn default_spam_escalate_action() -> String {
+    "kick".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotGuardConfig {
+    /// 全局 bot_guard 开关（对标 gemini BOT_GUARD_ENABLED）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 新机器人入群宽限秒数（最低 5，见 pipeline::bot_guard::grace_seconds）
+    #[serde(default = "default_bot_guard_grace_sec")]
+    pub grace_sec: u64,
+}
+
+impl Default for BotGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            grace_sec: default_bot_guard_grace_sec(),
+        }
+    }
+}
+
+fn default_bot_guard_grace_sec() -> u64 {
+    300
+}

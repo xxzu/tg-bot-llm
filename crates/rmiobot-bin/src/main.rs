@@ -1,0 +1,216 @@
+use anyhow::{Context, Result};
+use rmiobot_agent::{build_dispatcher_with_runtime_client, OpenAiClient};
+use rmiobot_config::AppConfig;
+use rmiobot_ml::build_follow_up_judge;
+use rmiobot_pipeline::ChatPipeline;
+use rmiobot_spam::BayesSpamConfig as SpamRuntimeConfig;
+use rmiobot_storage::{
+    connect_all, BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MessageCacheStore,
+    ModerationRecordsRepo, SessionSettingsRepo, SpamWarningsRepo,
+};
+use std::sync::Arc;
+use teloxide::prelude::*;
+use tracing::info;
+
+mod agent_runtime;
+mod handlers;
+mod health;
+mod history;
+mod media;
+mod menu_session;
+mod present;
+mod rag;
+mod runtime;
+mod spam;
+mod state;
+mod throttle;
+
+use state::AppState;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,rmiobot=debug".into()),
+        )
+        .init();
+
+    let config = Arc::new(AppConfig::load().context("加载 config/settings.toml 失败")?);
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e))
+        .context("配置校验失败")?;
+    if std::env::args().any(|arg| arg == "--check-config") {
+        info!(
+            mode = %config.runtime.mode,
+            agent = config.agent.enabled,
+            tools = config.agent.tools.enabled,
+            streaming = config.agent.streaming,
+            models = config.agent.models.len(),
+            "配置校验通过（未连接外部服务）"
+        );
+        return Ok(());
+    }
+    let args = std::env::args().collect::<Vec<_>>();
+    if let Some(index) = args.iter().position(|arg| arg == "--resolve-username") {
+        let username = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("--resolve-username 后必须提供 @username"))?;
+        let bot_token = config
+            .effective_token()
+            .map_err(|error| anyhow::anyhow!(error))?;
+        match agent_runtime::resolve_username_diagnostic(&config.agent.tools, bot_token, username)
+            .await
+            .map_err(anyhow::Error::msg)?
+        {
+            Some(user_id) => println!("{user_id}"),
+            None => println!("not_found"),
+        }
+        return Ok(());
+    }
+    let _instance_lock = runtime::InstanceLock::acquire(&config.runtime.lock_file)?;
+    let health_server = health::HealthServer::start(&config.health).await?;
+    if let Some(server) = &health_server {
+        info!(address = %server.address(), "health server listening");
+    }
+
+    let pools = connect_all(&config.database_url, &config.bayes_database_url)
+        .await
+        .context("数据库连接失败")?;
+
+    let groups = GroupSettingsRepo::new(pools.main.clone());
+    let warnings = SpamWarningsRepo::new(pools.main.clone());
+    let moderation = ModerationRecordsRepo::new(pools.main.clone());
+    let bot_guard = BotGuardRepo::new(pools.main.clone());
+    bot_guard
+        .load_whitelist_cache()
+        .await
+        .context("bot_guard 白名单加载失败")?;
+
+    let spam_cfg = SpamRuntimeConfig {
+        enabled: config.bayes_spam.enabled,
+        probability_threshold: config.bayes_spam.probability_threshold,
+        chinese_space_threshold: config.bayes_spam.chinese_space_threshold,
+        short_message_word_threshold: config.bayes_spam.short_message_word_threshold,
+    };
+    let bayes = BayesStore::new(pools.bayes, spam_cfg);
+    bayes.ensure_ready(0).await.context("bayes 初始化失败")?;
+
+    let conversations = ConversationStore::new(pools.main.clone());
+    let message_cache = MessageCacheStore::new(pools.main.clone());
+    let sessions = SessionSettingsRepo::new(pools.main.clone());
+    let rag = rag::RagRuntime::build(config.as_ref(), pools.main.clone())
+        .await
+        .context("RAG 运行时初始化失败")?;
+    let bot_token = config
+        .effective_token()
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let bot = Bot::new(bot_token);
+    let history_provider = Arc::new(history::StorageHistory::new(
+        conversations.clone(),
+        message_cache.clone(),
+        rag.clone(),
+    ));
+    let moderation_runtime = Arc::new(
+        agent_runtime::TelegramModerationRuntime::new(
+            bot.clone(),
+            warnings.clone(),
+            groups.clone(),
+            moderation.clone(),
+            message_cache.clone(),
+            config.agent.tools.clone(),
+            bot_token,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?,
+    );
+    let model_selector = Arc::new(history::StorageModelSelector::new(
+        sessions.clone(),
+        groups.clone(),
+    ));
+    let agent_client = OpenAiClient::new(config.agent.clone());
+    let dispatcher = build_dispatcher_with_runtime_client(
+        agent_client.clone(),
+        config.agent.clone(),
+        config.performance.clone(),
+        history_provider,
+        model_selector,
+        moderation_runtime,
+    );
+    let judge = build_follow_up_judge(&config.ml);
+    let pipeline = Arc::new(ChatPipeline::with_bayes_detector(
+        config.as_ref(),
+        dispatcher,
+        judge,
+        bayes.detector(),
+    ));
+
+    let state = AppState {
+        config: Arc::clone(&config),
+        agent_client,
+        pipeline,
+        groups,
+        bayes,
+        warnings,
+        moderation,
+        bot_guard: bot_guard.clone(),
+        conversations,
+        message_cache,
+        rag,
+        sessions,
+        throttle: Arc::new(throttle::ChatThrottle::new()),
+        menu_sessions: Arc::new(menu_session::MenuSessionManager::new()),
+    };
+
+    info!("RmioBot 启动中…");
+    handlers::commands::register_menu(bot.clone());
+    handlers::bot_guard::rearm_pending_on_startup(bot.clone(), bot_guard, config.bot_guard.clone())
+        .await
+        .context("bot_guard rearm 失败")?;
+    if let Some(server) = &health_server {
+        server.mark_ready();
+    }
+
+    let handler = dptree::entry()
+        .branch(
+            Update::filter_chat_member().endpoint(handlers::bot_guard::handle_chat_member_update),
+        )
+        .branch(
+            Update::filter_message()
+                .filter(|message: Message| {
+                    handlers::service_messages::is_deletable_service(&message)
+                })
+                .endpoint(handlers::service_messages::handle_service_message),
+        )
+        .branch(
+            Update::filter_message()
+                .filter(|msg: Message| !msg.text().is_some_and(|t| t.starts_with('/')))
+                .endpoint(handlers::message::handle_chat_message),
+        )
+        .branch(
+            Update::filter_message()
+                .filter(|msg: Message| msg.text().is_some_and(|t| t.starts_with('/')))
+                .endpoint(handlers::commands::handle_command),
+        )
+        .branch(
+            Update::filter_callback_query()
+                .filter(|query: CallbackQuery| handlers::menu::is_menu_callback(&query))
+                .endpoint(handlers::menu::handle_callback),
+        )
+        .branch(
+            Update::filter_callback_query()
+                .filter(|query: CallbackQuery| handlers::config::is_config_callback(&query))
+                .endpoint(handlers::config::handle_callback),
+        )
+        .branch(Update::filter_callback_query().endpoint(handlers::menu::handle_unknown_callback));
+
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![state])
+        .enable_ctrlc_handler()
+        .build()
+        .dispatch()
+        .await;
+
+    Ok(())
+}

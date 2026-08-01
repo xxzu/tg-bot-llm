@@ -1,0 +1,26 @@
+[Unit]
+Description=RmioBot Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rmiobot
+Group=rmiobot
+WorkingDirectory=/opt/rmiobot
+EnvironmentFile=/etc/rmiobot/rmiobot.env
+Environment=RUST_LOG=info,rmiobot=info
+ExecStart=/opt/rmiobot/bin/rmiobot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/rmiobot/data
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

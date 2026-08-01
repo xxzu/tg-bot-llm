@@ -1,0 +1,9 @@
+/target/
+/data/
+/logs/
+/research_*/
+/.env
+/config/local.toml
+/config/settings.toml
+*.session
+/commands_hash

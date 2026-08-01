@@ -1,0 +1,29 @@
+[package]
+name = "rmiobot-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["heuristic-judge"]
+heuristic-judge = []
+# 本地 candle judge 集成骨架；启用后引入 tokio 运行时做超时/spawn_blocking。
+# 真实量化权重推理为文档化的后续接入点（见 docs/candle-integration.md）。
+candle-judge = []
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+rmiobot-config.workspace = true
+rmiobot-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "macros"] }
+turbovec.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "time", "macros"] }

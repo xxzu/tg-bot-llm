@@ -1,0 +1,22 @@
+[package]
+name = "rmiobot-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+rand.workspace = true
+rmiobot-config.workspace = true
+rmiobot-core.workspace = true
+rmiobot-spam.workspace = true
+rmiobot-storage.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

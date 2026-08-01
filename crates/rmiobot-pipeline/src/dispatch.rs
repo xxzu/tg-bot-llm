@@ -1,0 +1,87 @@
+use async_trait::async_trait;
+use rmiobot_core::{DispatchResult, IncomingChatContext, ReplyDeliveryMode};
+use tokio::sync::mpsc;
+
+#[async_trait]
+pub trait ResponseDispatcher: Send + Sync {
+    async fn dispatch(&self, ctx: &IncomingChatContext) -> DispatchResult;
+
+    async fn dispatch_stream(
+        &self,
+        ctx: &IncomingChatContext,
+        stream_tx: Option<mpsc::Sender<String>>,
+    ) -> DispatchResult {
+        drop(stream_tx);
+        self.dispatch(ctx).await
+    }
+}
+
+/// Mock dispatcher for tests and Phase 1 bin echo mode.
+pub struct MockDispatcher {
+    response: String,
+}
+
+impl MockDispatcher {
+    pub fn new(response: impl Into<String>) -> Self {
+        Self {
+            response: response.into(),
+        }
+    }
+
+    pub fn echo(prefix: &str) -> Self {
+        Self {
+            response: prefix.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl ResponseDispatcher for MockDispatcher {
+    async fn dispatch(&self, ctx: &IncomingChatContext) -> DispatchResult {
+        let text = if self.response.is_empty() {
+            format!("echo: {}", ctx.message_text)
+        } else {
+            self.response.clone()
+        };
+        DispatchResult {
+            response_text: text.clone(),
+            delivery_mode: ReplyDeliveryMode::MultiSegment,
+            mod_note: None,
+            error: None,
+            full_output: text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmiobot_core::{ChatType, TriggerKind};
+
+    fn sample_ctx() -> IncomingChatContext {
+        IncomingChatContext {
+            user_id: 1,
+            chat_id: 100,
+            chat_type: ChatType::Supergroup,
+            message_id: 1,
+            message_text: "test".into(),
+            reply_to_message_id: None,
+            reply_to_user_id: None,
+            operator_is_anonymous_admin: false,
+            has_voice: false,
+            is_reply_to_bot: false,
+            is_mention: true,
+            has_wake_word: false,
+            has_nickname_wake: false,
+            is_follow_up: false,
+            trigger_kind: TriggerKind::Explicit,
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_dispatcher_returns_response() {
+        let d = MockDispatcher::new("mock reply");
+        let result = d.dispatch(&sample_ctx()).await;
+        assert_eq!(result.response_text, "mock reply");
+    }
+}

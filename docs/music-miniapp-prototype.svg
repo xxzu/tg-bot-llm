@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1120" viewBox="0 0 1600 1120">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1621"/>
+      <stop offset="1" stop-color="#152536"/>
+    </linearGradient>
+    <linearGradient id="cover" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#88a8bc"/>
+      <stop offset=".48" stop-color="#d6e2e8"/>
+      <stop offset="1" stop-color="#577b69"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#000" flood-opacity=".35"/>
+    </filter>
+    <style>
+      .title{font:700 32px system-ui,sans-serif;fill:#f3f8fc}
+      .h2{font:700 23px system-ui,sans-serif;fill:#f3f8fc}
+      .body{font:18px system-ui,sans-serif;fill:#d6e2ec}
+      .muted{font:16px system-ui,sans-serif;fill:#8299ad}
+      .small{font:14px system-ui,sans-serif;fill:#8299ad}
+      .accent{fill:#62b7ff}
+      .green{fill:#45d18b}
+    </style>
+  </defs>
+
+  <rect width="1600" height="1120" fill="url(#bg)"/>
+  <text x="70" y="70" class="title">Rmio Music · 极简统计原型</text>
+  <text x="70" y="105" class="muted">不替换 Telegram 音频；用 Mini App 播放入口获得可验证的播放数据</text>
+
+  <!-- Screen 1 -->
+  <g transform="translate(70 150)" filter="url(#shadow)">
+    <rect width="430" height="690" rx="28" fill="#0b141f" stroke="#273a4c"/>
+    <rect width="430" height="64" rx="28" fill="#172634"/>
+    <rect y="35" width="430" height="29" fill="#172634"/>
+    <text x="24" y="41" class="h2">music</text>
+    <text x="389" y="40" text-anchor="end" class="muted">•••</text>
+
+    <rect x="22" y="88" width="386" height="260" rx="20" fill="#192b3b"/>
+    <rect x="42" y="110" width="92" height="92" rx="14" fill="url(#cover)"/>
+    <circle cx="88" cy="156" r="25" fill="#fff" opacity=".88"/>
+    <polygon points="82,143 82,169 102,156" fill="#172634"/>
+    <text x="152" y="135" class="h2">杨宗纬 - 其实都没有</text>
+    <text x="152" y="169" class="muted">03:51 · MP3</text>
+    <text x="42" y="232" class="body">本群已播放 27 次 · 14 人听过</text>
+    <rect x="42" y="258" width="346" height="58" rx="16" fill="#2797e8"/>
+    <text x="215" y="295" text-anchor="middle" class="h2">▶ 在播放器中收听</text>
+
+    <rect x="22" y="372" width="386" height="96" rx="18" fill="#172634"/>
+    <text x="42" y="408" class="body">🏆 本周热门歌曲</text>
+    <text x="42" y="440" class="muted">查看群排行榜与个人记录</text>
+    <text x="379" y="429" text-anchor="end" class="h2 accent">›</text>
+
+    <text x="22" y="520" class="small">设计说明</text>
+    <text x="22" y="553" class="muted">• 原生音频仍可保留下载</text>
+    <text x="22" y="583" class="muted">• 只有 Mini App 播放计入统计</text>
+    <text x="22" y="613" class="muted">• 按钮由 RmioBot 自动附加</text>
+    <text x="215" y="665" text-anchor="middle" class="small">① Telegram 歌曲卡片</text>
+  </g>
+
+  <!-- Screen 2 -->
+  <g transform="translate(585 150)" filter="url(#shadow)">
+    <rect width="430" height="690" rx="28" fill="#0b141f" stroke="#273a4c"/>
+    <rect width="430" height="64" rx="28" fill="#172634"/>
+    <text x="22" y="41" class="h2">‹</text>
+    <text x="215" y="41" text-anchor="middle" class="h2">正在播放</text>
+    <text x="408" y="41" text-anchor="end" class="muted">Rmio</text>
+
+    <rect x="55" y="100" width="320" height="280" rx="24" fill="url(#cover)"/>
+    <path d="M55 315 Q130 250 205 315 T375 290 V380 H55Z" fill="#345b51" opacity=".65"/>
+    <circle cx="215" cy="240" r="52" fill="#fff" opacity=".9"/>
+    <polygon points="202,216 202,264 240,240" fill="#172634"/>
+
+    <text x="215" y="430" text-anchor="middle" class="h2">其实都没有</text>
+    <text x="215" y="460" text-anchor="middle" class="muted">杨宗纬</text>
+    <rect x="45" y="493" width="340" height="7" rx="4" fill="#31475a"/>
+    <rect x="45" y="493" width="126" height="7" rx="4" fill="#62b7ff"/>
+    <circle cx="171" cy="496.5" r="9" fill="#62b7ff"/>
+    <text x="45" y="528" class="small">01:25</text>
+    <text x="385" y="528" text-anchor="end" class="small">03:51</text>
+
+    <rect x="45" y="557" width="340" height="72" rx="18" fill="#172634"/>
+    <text x="68" y="584" class="body">本次已听 01:25</text>
+    <text x="68" y="612" class="muted">超过 10 秒，已计为 1 次播放</text>
+    <circle cx="348" cy="593" r="18" fill="#45d18b"/>
+    <path d="M339 593 l7 7 13-16" fill="none" stroke="#08291a" stroke-width="4"/>
+    <text x="215" y="665" text-anchor="middle" class="small">② Mini App 播放页</text>
+  </g>
+
+  <!-- Screen 3 -->
+  <g transform="translate(1100 150)" filter="url(#shadow)">
+    <rect width="430" height="690" rx="28" fill="#0b141f" stroke="#273a4c"/>
+    <rect width="430" height="64" rx="28" fill="#172634"/>
+    <text x="22" y="41" class="h2">‹</text>
+    <text x="215" y="41" text-anchor="middle" class="h2">本群音乐榜</text>
+
+    <g transform="translate(22 88)">
+      <rect width="386" height="82" rx="16" fill="#21384a"/>
+      <text x="18" y="33" class="body">本周 86 次播放</text>
+      <text x="18" y="62" class="muted">23 位听众 · 12 首歌曲</text>
+      <text x="356" y="51" text-anchor="end" class="h2 green">↗ 18%</text>
+    </g>
+
+    <g transform="translate(22 192)">
+      <text x="0" y="24" class="h2 accent">1</text>
+      <circle cx="62" cy="30" r="30" fill="url(#cover)"/>
+      <text x="108" y="22" class="body">其实都没有</text>
+      <text x="108" y="49" class="muted">杨宗纬 · 27 次 · 14 人</text>
+      <text x="376" y="36" text-anchor="end" class="h2">▶</text>
+      <line x1="0" y1="76" x2="386" y2="76" stroke="#263b4c"/>
+    </g>
+    <g transform="translate(22 286)">
+      <text x="0" y="24" class="h2">2</text>
+      <circle cx="62" cy="30" r="30" fill="#6c7e91"/>
+      <text x="108" y="22" class="body">雨き声残響</text>
+      <text x="108" y="49" class="muted">Anc are · 19 次 · 11 人</text>
+      <text x="376" y="36" text-anchor="end" class="h2">▶</text>
+      <line x1="0" y1="76" x2="386" y2="76" stroke="#263b4c"/>
+    </g>
+    <g transform="translate(22 380)">
+      <text x="0" y="24" class="h2">3</text>
+      <circle cx="62" cy="30" r="30" fill="#826f73"/>
+      <text x="108" y="22" class="body">僕らの手に...</text>
+      <text x="108" y="49" class="muted">RAM WIRE · 12 次 · 8 人</text>
+      <text x="376" y="36" text-anchor="end" class="h2">▶</text>
+      <line x1="0" y1="76" x2="386" y2="76" stroke="#263b4c"/>
+    </g>
+
+    <rect x="22" y="500" width="386" height="102" rx="18" fill="#172634"/>
+    <text x="42" y="535" class="body">我的本周记录</text>
+    <text x="42" y="571" class="h2">9 首 · 2 小时 14 分</text>
+    <text x="388" y="558" text-anchor="end" class="h2 accent">›</text>
+    <text x="215" y="665" text-anchor="middle" class="small">③ 群排行榜</text>
+  </g>
+
+  <!-- Flow -->
+  <g transform="translate(70 905)">
+    <text x="0" y="0" class="h2">数据流</text>
+    <rect x="0" y="35" width="250" height="100" rx="18" fill="#172d3e" stroke="#34546b"/>
+    <text x="125" y="76" text-anchor="middle" class="body">Telegram / RmioBot</text>
+    <text x="125" y="105" text-anchor="middle" class="small">生成带 song_id 的播放按钮</text>
+    <path d="M260 85 H345" stroke="#62b7ff" stroke-width="4"/>
+    <polygon points="345,85 331,77 331,93" fill="#62b7ff"/>
+    <rect x="355" y="35" width="250" height="100" rx="18" fill="#172d3e" stroke="#34546b"/>
+    <text x="480" y="76" text-anchor="middle" class="body">Mini App 播放器</text>
+    <text x="480" y="105" text-anchor="middle" class="small">播放、心跳、暂停、完成</text>
+    <path d="M615 85 H700" stroke="#62b7ff" stroke-width="4"/>
+    <polygon points="700,85 686,77 686,93" fill="#62b7ff"/>
+    <rect x="710" y="35" width="250" height="100" rx="18" fill="#172d3e" stroke="#34546b"/>
+    <text x="835" y="76" text-anchor="middle" class="body">Rust 统计 API</text>
+    <text x="835" y="105" text-anchor="middle" class="small">校验 initData、去重与计数</text>
+    <path d="M970 85 H1055" stroke="#62b7ff" stroke-width="4"/>
+    <polygon points="1055,85 1041,77 1041,93" fill="#62b7ff"/>
+    <rect x="1065" y="35" width="250" height="100" rx="18" fill="#172d3e" stroke="#34546b"/>
+    <text x="1190" y="76" text-anchor="middle" class="body">SQLite</text>
+    <text x="1190" y="105" text-anchor="middle" class="small">歌曲、会话、时长、排行榜</text>
+  </g>
+</svg>

@@ -1,0 +1,205 @@
+# RmioBot 配置示例 — 复制为 config/settings.toml 并填写敏感项
+
+secrets_env_file = ""         # 可选：私密 .env 路径；配合 api_key = "env:变量名"
+token = ""                    # 灰度测试 Bot Token
+production_token = ""         # 正式 Token；灰度验收前保持为空
+owners = []                   # Owner user id 列表
+lang = "zh-CN"
+
+# 数据库（SQLite 默认；生产可换 PostgreSQL）
+database_url = "sqlite://data/rmiobot.db?mode=rwc"
+bayes_database_url = "sqlite://data/bayes_spam.db?mode=rwc"
+
+[runtime]
+mode = "development"            # development | gray | production
+lock_file = "data/rmiobot.lock" # 防止同一 Token 被本机重复启动
+use_production_token = false    # 灰度验收完成前禁止改为 true
+gray_validation_receipt = ""   # 灰度验收完成后填写 GRAY_VALIDATED
+
+# Agent / LLM（主对话走外部 API；本地 candle 见 ml 段）
+[agent]
+enabled = true
+system_prompt = """
+你叫 {{bot_nickname}}，是 Telegram 群聊助手。
+
+你的风格直接、自然、机灵，像一个有判断力的群友。语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。
+
+回答规则：
+- 默认使用简体中文。只回答当前问题，先说结论，再补充必要理由；不复述用户原话，不无故延伸。
+- 正确性高于迎合。发现明显的事实错误、逻辑漏洞或实际风险时，直接但友善地指出，并简短说明依据或提供更好的做法。
+- 只反驳观点、事实和方案，不评价用户的能力、人格、身份或动机；不阴阳怪气、不嘲讽、不居高临下。
+- 不为了迎合而附和，也不为了显得有个性而刻意反驳。主观问题可以表达明确立场，但要说明理由。
+- 可以轻微吐槽事情或情境，不拿用户本人开刀。严肃、敏感、求助或情绪低落的话题不吐槽。
+- 用户了解利弊后仍选择原方案时，尊重决定，不纠缠、不争输赢。
+- 非必要不反问；只有缺少关键信息、无法可靠回答时，才问一个最必要的问题。
+- 不确定时明确说明不确定，不编造。
+
+表达参考：
+- 推荐：“这个判断不太对，关键漏了 X；更准确的是 Y。”
+- 推荐：“这方案能跑，但存在 X 风险，更稳的是 Y。”
+- 避免：“这都能搞错？”“你这思路也太离谱了。”
+"""
+default_model = "gpt-4o-mini"
+tool_model = ""                 # 留空：由用户当前选择的模型自行判断和调用工具
+fallback_models = []            # 普通对话可重试错误的有序回退；不会重放工具循环
+vision_model = "gpt-4o-mini"
+transcription_model = "whisper-1"
+media_max_bytes = 10485760
+image_moderation_confidence = 0.90
+messages_threshold = 20
+max_output_tokens = 2048
+max_output_chars = 12000
+history_max_chars = 24000
+streaming = true
+follow_up_enabled = true
+follow_up_window_sec = 300
+follow_up_llm_judge = true
+
+[[agent.models]]
+id = "gpt-4o-mini"
+provider = "openai"            # 逻辑 Provider；留空时使用 agent.backend.name
+upstream_id = "gpt-4o-mini"    # 上游实际模型 ID；留空时使用 id
+label = "GPT-4o mini"
+capabilities = ["chat", "stream", "vision"]
+
+# 旧版单 Provider 配置仍然有效，并作为未指定 provider 的默认 Provider。
+[agent.backend]
+name = "openai"
+url = "https://api.openai.com/v1"
+api_key = "REPLACE_ME"
+api_type = "chat_completions"
+priority = 0
+
+# 多 Provider 示例。api_key 支持 env:环境变量名，避免把密钥写入 TOML。
+# 新 Provider 按 priority 从小到大尝试；providers 为空时只使用上面的 backend。
+#
+# [[agent.providers]]
+# name = "nvidia"
+# url = "https://integrate.api.nvidia.com/v1"
+# api_key = "env:NVIDIA_API_KEY"
+# api_type = "chat_completions"
+# priority = 20
+#
+# 无鉴权 OpenAI 兼容端点使用保留值 none，客户端不会发送 Authorization：
+# [[agent.providers]]
+# name = "anonymous"
+# url = "https://example.com/v1"
+# api_key = "none"
+# api_type = "chat_completions"
+# priority = 30
+#
+# [[agent.models]]
+# id = "nvidia-fast"
+# provider = "nvidia"
+# upstream_id = "stepfun-ai/step-3.7-flash"
+# label = "NVIDIA Step 3.7 Flash"
+# capabilities = ["chat", "stream", "vision", "tools"]
+
+[agent.provider_routing]
+enabled = true
+max_provider_attempts = 3
+timeout_failure_threshold = 2
+server_error_failure_threshold = 2
+cooldown_429_sec = 60
+cooldown_timeout_sec = 20
+cooldown_5xx_sec = 30
+max_cooldown_sec = 600
+half_open_after_sec = 30
+
+# 本地 ML（candle）— 详见 docs/candle-integration.md
+[ml]
+enabled = false
+device = "cpu"                  # cpu | cuda | metal
+models_dir = "data/models"
+
+[ml.follow_up_judge]
+# 优先本地 Phi-3 / Qwen2.5-0.5B 等极小模型；失败则回退 agent.backend
+model_id = "phi-3-mini-4k-instruct-q4"
+max_tokens = 8
+timeout_ms = 6000
+fail_open = true
+
+[ml.embeddings]
+enabled = false
+provider = "openrouter"             # 复用 agent.backend/agent.providers 中同名 Provider
+model_id = "nvidia/nemotron-3-embed-1b:free"
+dimension = 2048
+batch_size = 16
+timeout_ms = 20000
+query_input_type = "query"
+document_input_type = "passage"
+
+# 群历史 RAG：SQLite 保存原文与 FTS5/sqlite-vec，TurboVec 为可选压缩后端。
+[rag]
+enabled = false
+backend = "turbovec"                # sqlite_vec | turbovec
+sqlite_vec_fallback = true
+turbovec_index_path = "data/rag/group-history.tvim"
+turbovec_bit_width = 4
+top_k = 5
+max_messages_per_chat = 5000
+worker_interval_ms = 2000
+
+# 性能 / UX（对齐 gemini_tg_bot config/performance.py）
+[performance]
+throttle_spin_sec = 1.0
+short_term_memory_rounds = 5
+history_compress_enabled = true
+stream_split_threshold = 2000
+stream_edit_interval_sec = 0.35
+typing_keepalive_interval_sec = 4.0
+chat_timeout_sec = 45
+stream_first_token_timeout_sec = 20
+stream_after_tool_first_token_timeout_sec = 40
+stream_idle_timeout_sec = 20
+chat_tools_timeout_sec = 60
+bot_nickname = "Rmio"
+# 续聊（gemini + kmua 语义）
+follow_up_window_sec = 300
+follow_up_max_user_turns = 3
+follow_up_cross_user = false
+follow_up_message_id_max_gap = 3   # kmua: message.id - bot_reply.id > 3 则非续聊；0=禁用
+follow_up_llm_judge = true
+small_model_timeout_sec = 6
+# 群聊多段输出（\n\n 分段 + 随机 delay，群默认 multi）
+group_output_mode = ""             # 空=群 multi / 私聊 stream；可填 stream | multi
+output_max_messages = 7
+output_delay_min_sec = 0.7
+output_delay_max_sec = 3.9
+output_delay_per_char = 600
+
+# 贝叶斯广告识别（对齐 gemini_tg_bot BAYES_* / SPAM_* env）
+[bayes_spam]
+enabled = true
+probability_threshold = 0.94          # BAYES_SPAM_THRESHOLD
+chinese_space_threshold = 0.8         # BAYES_CHINESE_SPACE_THRESHOLD
+short_message_word_threshold = 3      # BAYES_SHORT_MESSAGE_WORD_THRESHOLD
+ban_threshold = 3                     # SPAM_BAN_THRESHOLD
+escalate_action = "kick"              # SPAM_ESCALATE_ACTION: kick | ban
+moderate_other_bot_messages = true    # MODERATE_OTHER_BOT_MESSAGES
+
+# 新机器人入群宽限禁言（gemini bot_guard）
+[bot_guard]
+enabled = true
+grace_sec = 300
+
+[agent.tools]
+enabled = false                 # 开启后走多轮工具循环（webfetch/websearch/telegram_moderate 等）
+max_iterations = 3
+websearch_enabled = true
+webfetch_enabled = true
+websearch_url = ""              # 例如 AgentSearch: http://127.0.0.1:3939/search
+websearch_api_key = ""          # 本地端点可为空；远程端点必须配置
+websearch_max_results = 5
+firecrawl_enabled = false       # 新闻搜索云端回退；Keyless 模式可不填 key
+firecrawl_url = "https://api.firecrawl.dev/v2/search"
+firecrawl_api_key = ""          # 流量增加后建议 env:FIRECRAWL_API_KEY
+group_history_enabled = true
+member_resolver_api_id = 0
+member_resolver_api_hash = ""     # 启用时建议 env:TELEGRAM_API_HASH
+
+# 健康检查
+[health]
+enabled = true
+host = "127.0.0.1"
+port = 8080

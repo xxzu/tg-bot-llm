@@ -1,0 +1,19 @@
+[Unit]
+Description=RmioBot Rust Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/tg_bot/RmioBot
+Environment=RUST_LOG=info,rmiobot=info
+ExecStart=/root/tg_bot/RmioBot/target/release/rmiobot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
