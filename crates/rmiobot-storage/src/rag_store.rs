@@ -110,6 +110,9 @@ impl RagStore {
                     THEN rag_chunks.embedding_attempts ELSE 0 END,
                 message_text=excluded.message_text,
                 updated_at=datetime('now')
+            WHERE rag_chunks.user_id IS NOT excluded.user_id
+               OR rag_chunks.username IS NOT excluded.username
+               OR rag_chunks.message_text IS NOT excluded.message_text
             "#,
         )
         .execute(&self.pool)
@@ -653,5 +656,34 @@ mod tests {
             .await
             .expect("fetch")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn backfill_only_writes_new_or_changed_messages() {
+        let pool = connect_main(&in_memory_main_url("rag_backfill"))
+            .await
+            .expect("pool");
+        sqlx::query(
+            "INSERT INTO message_cache(chat_id, message_id, user_id, username, message_text) \
+             VALUES (-1, 1, 10, 'alice', 'first')",
+        )
+        .execute(&pool)
+        .await
+        .expect("cache insert");
+        let store = RagStore::prepare(pool.clone(), 8, "test-model")
+            .await
+            .expect("store");
+        assert_eq!(store.backfill_message_cache().await.expect("first"), 1);
+        assert_eq!(store.backfill_message_cache().await.expect("unchanged"), 0);
+
+        sqlx::query(
+            "UPDATE message_cache SET message_text='changed' WHERE chat_id=-1 AND message_id=1",
+        )
+        .execute(&pool)
+        .await
+        .expect("cache update");
+        assert_eq!(store.backfill_message_cache().await.expect("changed"), 1);
+        let pending = store.pending(10).await.expect("pending");
+        assert_eq!(pending[0].message_text, "changed");
     }
 }

@@ -13,7 +13,7 @@ use teloxide::types::{ChatAction, MessageId, ParseMode};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
-use tracing::warn;
+use tracing::{info, warn};
 
 fn typing_interval(configured: f64) -> Duration {
     Duration::from_secs_f64(configured.clamp(1.0, 4.5))
@@ -339,22 +339,35 @@ pub async fn send_live_stream(
     mut rx: mpsc::Receiver<String>,
     perf: &PerformanceConfig,
 ) -> bool {
+    let started = Instant::now();
     let mut content = String::new();
     let mut placeholder: Option<Message> = None;
     let mut last_edit = Instant::now();
     let mut last_rendered = String::new();
+    let mut chunks_received = 0_u64;
+    let mut edits = 0_u64;
+    let mut ttft_ms = None;
 
     while let Some(token) = rx.recv().await {
+        chunks_received += 1;
+        if ttft_ms.is_none() && !token.trim().is_empty() {
+            ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
         content.push_str(&token);
         if content.trim().is_empty() {
             continue;
         }
 
         if placeholder.is_none() {
-            let request = bot.send_message(
-                chat_id,
-                markdown_to_telegram_html(&stream_preview(&content, perf.stream_split_threshold)),
-            );
+            let request = bot
+                .send_message(
+                    chat_id,
+                    markdown_to_telegram_html(&stream_preview(
+                        &content,
+                        perf.stream_split_threshold,
+                    )),
+                )
+                .parse_mode(ParseMode::Html);
             let sent = if let Some(message) = reply_to.as_ref() {
                 request.reply_to(message.id).await
             } else {
@@ -369,7 +382,10 @@ pub async fn send_live_stream(
                     placeholder = Some(message);
                     last_edit = Instant::now();
                 }
-                Err(_) => return false,
+                Err(error) => {
+                    warn!(?error, chat_id = chat_id.0, "发送首个流式消息失败");
+                    return false;
+                }
             }
             continue;
         }
@@ -384,15 +400,21 @@ pub async fn send_live_stream(
             let rendered =
                 markdown_to_telegram_html(&stream_preview(&content, perf.stream_split_threshold));
             if let Some(message) = placeholder.as_ref() {
-                if rendered != last_rendered
-                    && bot
+                if rendered != last_rendered {
+                    match bot
                         .edit_message_text(chat_id, message.id, rendered.clone())
                         .parse_mode(ParseMode::Html)
                         .await
-                        .is_ok()
-                {
-                    last_rendered = rendered;
-                    last_edit = Instant::now();
+                    {
+                        Ok(_) => {
+                            edits += 1;
+                            last_rendered = rendered;
+                            last_edit = Instant::now();
+                        }
+                        Err(error) => {
+                            warn!(?error, chat_id = chat_id.0, "编辑流式消息失败");
+                        }
+                    }
                 }
             }
         }
@@ -424,6 +446,16 @@ pub async fn send_live_stream(
             return false;
         }
     }
+    info!(
+        chat_id = chat_id.0,
+        ttft_ms = ttft_ms.unwrap_or_default(),
+        total_ms = started.elapsed().as_millis() as u64,
+        chunks = chunks_received,
+        chars = content.chars().count(),
+        edits,
+        messages = chunks.len(),
+        "Telegram 真流式回复完成"
+    );
     true
 }
 

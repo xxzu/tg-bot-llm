@@ -107,6 +107,20 @@ pub fn build_tool_specs_with_runtime(
         ));
     }
 
+    if cfg.weather_enabled {
+        specs.push(ToolSpec::with_parameters(
+            "weather",
+            "查询指定地点的当前天气和未来 7 天结构化预报。天气、气温、降雨、风力等问题必须使用此工具，禁止改用 websearch 或 newssearch。location 只填写地点，不要包含日期或‘天气’二字。每轮最多调用一次。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "location": { "type": "string", "description": "包含城市的地点名称，例如：北京、北京西城区、广州市天河区、Tokyo" }
+                },
+                "required": ["location"]
+            }),
+        ));
+    }
+
     if cfg.group_history_enabled {
         specs.push(ToolSpec::with_parameters(
             "search_group_history",
@@ -279,6 +293,13 @@ async fn execute_websearch(
         .json()
         .await
         .map_err(|error| format!("搜索响应解析失败: {error}"))?;
+    let upstream_status = payload
+        .pointer("/meta/upstream_status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+    if upstream_status == "error" {
+        return Err("搜索后端当前不可用".to_string());
+    }
     let results = payload
         .pointer("/web/results")
         .and_then(Value::as_array)
@@ -286,7 +307,6 @@ async fn execute_websearch(
         .ok_or_else(|| "搜索响应缺少 web.results/results".to_string())?;
     let lines: Vec<String> = results
         .iter()
-        .take(config.websearch_max_results.clamp(1, 10) as usize)
         .filter_map(|item| {
             let title = item.get("title")?.as_str()?.trim();
             let url = item.get("url")?.as_str()?.trim();
@@ -296,13 +316,281 @@ async fn execute_websearch(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            Some(format!("- {title}\n  {url}\n  {description}"))
+            let searchable = format!("{title} {url} {description}");
+            is_search_result_relevant(&query, &searchable)
+                .then(|| format!("- {title}\n  {url}\n  {description}"))
         })
+        .take(config.websearch_max_results.clamp(1, 10) as usize)
         .collect();
     if lines.is_empty() {
-        Ok("未找到相关网页结果。".to_string())
+        Ok(format!(
+            "未找到与“{query}”相关的可靠网页结果。请勿依据其他主题的结果作答。"
+        ))
     } else {
-        Ok(lines.join("\n"))
+        let warning = if upstream_status == "degraded" {
+            "搜索后端处于降级状态，以下仅保留与查询关键词相关的候选结果：\n"
+        } else {
+            ""
+        };
+        Ok(format!("{warning}{}", lines.join("\n")))
+    }
+}
+
+fn search_query_terms(query: &str) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "a", "an", "and", "for", "in", "is", "of", "the", "to", "what", "最新", "今天", "明天",
+        "后天", "一下", "什么", "如何", "怎么", "搜索", "查询", "请问", "天气", "预报",
+    ];
+    let mut terms = Vec::new();
+    let lower = query.to_lowercase();
+    for token in lower.split(|character: char| !character.is_ascii_alphanumeric()) {
+        if token.len() >= 2
+            && !STOP_WORDS.contains(&token)
+            && !terms.iter().any(|term| term == token)
+        {
+            terms.push(token.to_string());
+        }
+    }
+    let mut cjk_chunk = String::new();
+    let mut push_cjk = |chunk: &mut String| {
+        let cleaned = STOP_WORDS
+            .iter()
+            .fold(chunk.clone(), |value, stop| value.replace(stop, ""));
+        let chars: Vec<char> = cleaned.chars().collect();
+        if (2..=4).contains(&chars.len()) {
+            terms.push(cleaned);
+        } else {
+            for pair in chars.windows(2) {
+                let term: String = pair.iter().collect();
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        chunk.clear();
+    };
+    for character in query.chars() {
+        if ('\u{3400}'..='\u{9fff}').contains(&character) {
+            cjk_chunk.push(character);
+        } else if !cjk_chunk.is_empty() {
+            push_cjk(&mut cjk_chunk);
+        }
+    }
+    if !cjk_chunk.is_empty() {
+        push_cjk(&mut cjk_chunk);
+    }
+    terms
+}
+
+fn is_search_result_relevant(query: &str, result: &str) -> bool {
+    let terms = search_query_terms(query);
+    if terms.is_empty() {
+        return false;
+    }
+    let result = result.to_lowercase();
+    terms.iter().any(|term| result.contains(term))
+}
+
+async fn execute_weather(
+    http: &reqwest::Client,
+    config: &AgentToolsConfig,
+    args: &str,
+) -> Result<String, String> {
+    if !config.weather_enabled {
+        return Err("本群未开启天气查询工具".to_string());
+    }
+    let requested = parse_string_arg(args, "location")?;
+    let (place, used_query) = geocode_weather_location(http, config, &requested).await?;
+    let latitude = place
+        .get("latitude")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "地点解析结果缺少纬度".to_string())?;
+    let longitude = place
+        .get("longitude")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "地点解析结果缺少经度".to_string())?;
+    let timezone = place
+        .get("timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let response = http
+        .get(config.weather_forecast_url.trim())
+        .query(&[
+            ("latitude", latitude.to_string()),
+            ("longitude", longitude.to_string()),
+            ("timezone", timezone.to_string()),
+            ("forecast_days", "7".to_string()),
+            ("current", "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m".to_string()),
+            ("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max".to_string()),
+        ])
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|error| format!("天气预报请求失败: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("天气预报返回 HTTP {}", response.status().as_u16()));
+    }
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("天气预报解析失败: {error}"))?;
+    format_weather_output(&requested, &used_query, &place, &payload)
+}
+
+async fn geocode_weather_location(
+    http: &reqwest::Client,
+    config: &AgentToolsConfig,
+    requested: &str,
+) -> Result<(Value, String), String> {
+    let mut candidates = vec![requested.to_string()];
+    for municipality in ["北京", "上海", "天津", "重庆"] {
+        if requested.starts_with(municipality) && requested != municipality {
+            candidates.push(municipality.to_string());
+        }
+    }
+    if let Some(city_end) = requested.chars().position(|character| character == '市') {
+        let city: String = requested.chars().take(city_end + 1).collect();
+        if city.chars().count() >= 2 && !candidates.contains(&city) {
+            candidates.push(city);
+        }
+    }
+    for candidate in candidates {
+        let response = http
+            .get(config.weather_geocoding_url.trim())
+            .query(&[
+                ("name", candidate.as_str()),
+                ("count", "5"),
+                ("language", "zh"),
+                ("format", "json"),
+            ])
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|error| format!("地点解析请求失败: {error}"))?;
+        if !response.status().is_success() {
+            continue;
+        }
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("地点解析响应无效: {error}"))?;
+        if let Some(place) = payload
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|results| results.first())
+        {
+            return Ok((place.clone(), candidate));
+        }
+    }
+    Err(format!("无法解析地点“{requested}”，请提供城市名称"))
+}
+
+fn format_weather_output(
+    requested: &str,
+    used_query: &str,
+    place: &Value,
+    payload: &Value,
+) -> Result<String, String> {
+    let place_name = ["country", "admin1", "admin2", "name"]
+        .iter()
+        .filter_map(|key| place.get(key).and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .fold(Vec::<&str>::new(), |mut values, value| {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+            values
+        })
+        .join(" · ");
+    let current = payload.get("current").and_then(Value::as_object);
+    let current_line = current.map(|current| {
+        format!(
+            "当前：{}，气温 {}°C，体感 {}°C，湿度 {}%，降水 {} mm，风速 {} km/h。",
+            weather_code_text(current.get("weather_code").and_then(Value::as_i64)),
+            json_number(current.get("temperature_2m")),
+            json_number(current.get("apparent_temperature")),
+            json_number(current.get("relative_humidity_2m")),
+            json_number(current.get("precipitation")),
+            json_number(current.get("wind_speed_10m")),
+        )
+    });
+    let daily = payload
+        .get("daily")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "天气响应缺少 daily 数据".to_string())?;
+    let dates = daily
+        .get("time")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "天气响应缺少日期".to_string())?;
+    let mut lines = Vec::new();
+    for (index, date) in dates.iter().take(7).enumerate() {
+        let date = date.as_str().unwrap_or("未知日期");
+        let code = daily_array_value(daily, "weather_code", index).and_then(Value::as_i64);
+        lines.push(format!(
+            "- {date}：{}，{}～{}°C，最大降水概率 {}%，最大风速 {} km/h",
+            weather_code_text(code),
+            json_number(daily_array_value(daily, "temperature_2m_min", index)),
+            json_number(daily_array_value(daily, "temperature_2m_max", index)),
+            json_number(daily_array_value(
+                daily,
+                "precipitation_probability_max",
+                index
+            )),
+            json_number(daily_array_value(daily, "wind_speed_10m_max", index)),
+        ));
+    }
+    if lines.is_empty() {
+        return Err("天气响应没有可用预报".to_string());
+    }
+    let fallback = (requested != used_query)
+        .then(|| format!("注意：区县“{requested}”未精确命中，已按上级地点“{used_query}”查询。\n"));
+    Ok(format!(
+        "天气数据（Open-Meteo）\n查询地点：{requested}\n解析地点：{place_name}\n{}{}\n未来 7 天：\n{}",
+        fallback.unwrap_or_default(),
+        current_line.unwrap_or_else(|| "当前实况暂缺。".to_string()),
+        lines.join("\n")
+    ))
+}
+
+fn daily_array_value<'a>(
+    daily: &'a serde_json::Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Option<&'a Value> {
+    daily
+        .get(key)
+        .and_then(Value::as_array)
+        .and_then(|values| values.get(index))
+}
+
+fn json_number(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_f64)
+        .map(|number| format!("{number:.1}"))
+        .unwrap_or_else(|| "未知".to_string())
+}
+
+fn weather_code_text(code: Option<i64>) -> &'static str {
+    match code {
+        Some(0) => "晴",
+        Some(1) => "大致晴朗",
+        Some(2) => "局部多云",
+        Some(3) => "阴",
+        Some(45 | 48) => "雾",
+        Some(51 | 53 | 55) => "毛毛雨",
+        Some(56 | 57) => "冻毛毛雨",
+        Some(61) => "小雨",
+        Some(63) => "中雨",
+        Some(65) => "大雨",
+        Some(66 | 67) => "冻雨",
+        Some(71) => "小雪",
+        Some(73) => "中雪",
+        Some(75 | 77) => "大雪",
+        Some(80..=82) => "阵雨",
+        Some(85 | 86) => "阵雪",
+        Some(95) => "雷雨",
+        Some(96 | 99) => "雷雨伴冰雹",
+        _ => "天气状况未知",
     }
 }
 
@@ -714,6 +1002,7 @@ fn build_executor_with_policy(
                     let query = parse_string_arg(&args, "query")?;
                     execute_newssearch(&http, &context.config, &query).await
                 }
+                "weather" => execute_weather(&http, &context.config, &args).await,
                 "webfetch" => {
                     if !context.config.webfetch_enabled {
                         return Err("本群未开启网页抓取工具".to_string());
@@ -953,6 +1242,7 @@ mod tests {
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"ping"));
         assert!(names.contains(&"current_time"));
+        assert!(names.contains(&"weather"));
         assert!(names.contains(&"webfetch"));
         assert!(!names.contains(&"telegram_moderate"));
         assert!(!names.contains(&"websearch"));
@@ -1097,6 +1387,113 @@ mod tests {
             .expect("local search");
         assert!(output.contains("AgentSearch"));
         assert!(output.contains("Self-hosted search API"));
+    }
+
+    #[tokio::test]
+    async fn websearch_filters_results_unrelated_to_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {
+                        "title": "YouTube Creator Awards",
+                        "url": "https://youtube.com/creators",
+                        "snippet": "Grow your video channel"
+                    },
+                    {
+                        "title": "北京天气预报",
+                        "url": "https://weather.example/beijing",
+                        "snippet": "西城区明天有雨"
+                    }
+                ],
+                "meta": { "upstream_status": "degraded" }
+            })))
+            .mount(&server)
+            .await;
+        let context = ToolExecutionContext {
+            config: AgentToolsConfig {
+                websearch_url: format!("{}/search", server.uri()),
+                ..AgentToolsConfig::default()
+            },
+            ..ToolExecutionContext::default()
+        };
+        let exec = build_executor_with_context(reqwest::Client::new(), context);
+        let output = exec(
+            "websearch".into(),
+            r#"{"query":"北京西城区明天天气预报"}"#.into(),
+        )
+        .await
+        .expect("search");
+
+        assert!(output.contains("北京天气预报"));
+        assert!(output.contains("降级状态"));
+        assert!(!output.contains("YouTube"));
+    }
+
+    #[tokio::test]
+    async fn weather_uses_structured_forecast_and_marks_city_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/geocode"))
+            .and(query_param("name", "北京西城区"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/geocode"))
+            .and(query_param("name", "北京"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "name": "北京",
+                    "latitude": 39.9075,
+                    "longitude": 116.3972,
+                    "timezone": "Asia/Shanghai",
+                    "country": "中国",
+                    "admin1": "北京市"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/forecast"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "current": {
+                    "temperature_2m": 28.5,
+                    "apparent_temperature": 30.0,
+                    "relative_humidity_2m": 60,
+                    "precipitation": 0.0,
+                    "weather_code": 2,
+                    "wind_speed_10m": 8.5
+                },
+                "daily": {
+                    "time": ["2026-08-02", "2026-08-03"],
+                    "weather_code": [2, 61],
+                    "temperature_2m_max": [33.0, 30.0],
+                    "temperature_2m_min": [24.0, 22.0],
+                    "precipitation_probability_max": [10, 70],
+                    "wind_speed_10m_max": [15.0, 18.0]
+                }
+            })))
+            .mount(&server)
+            .await;
+        let context = ToolExecutionContext {
+            config: AgentToolsConfig {
+                weather_geocoding_url: format!("{}/geocode", server.uri()),
+                weather_forecast_url: format!("{}/forecast", server.uri()),
+                ..AgentToolsConfig::default()
+            },
+            ..ToolExecutionContext::default()
+        };
+        let exec = build_executor_with_context(reqwest::Client::new(), context);
+        let output = exec("weather".into(), r#"{"location":"北京西城区"}"#.into())
+            .await
+            .expect("weather");
+
+        assert!(output.contains("天气数据（Open-Meteo）"));
+        assert!(output.contains("已按上级地点“北京”查询"));
+        assert!(output.contains("2026-08-03：小雨"));
+        assert!(output.contains("22.0～30.0°C"));
     }
 
     #[tokio::test]

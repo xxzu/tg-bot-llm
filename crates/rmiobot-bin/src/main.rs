@@ -10,7 +10,7 @@ use rmiobot_storage::{
 };
 use std::sync::Arc;
 use teloxide::prelude::*;
-use tracing::info;
+use tracing::{error, info, warn};
 
 mod agent_runtime;
 mod handlers;
@@ -30,6 +30,7 @@ use state::AppState;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,rmiobot=debug".into()),
@@ -205,11 +206,31 @@ async fn main() -> Result<()> {
         )
         .branch(Update::filter_callback_query().endpoint(handlers::menu::handle_unknown_callback));
 
-    Dispatcher::builder(bot, handler)
+    let mut dispatcher = Dispatcher::builder(bot.clone(), handler)
         .dependencies(dptree::deps![state])
         .enable_ctrlc_handler()
-        .build()
-        .dispatch()
+        .build();
+    let listener = teloxide::update_listeners::polling_default(bot).await;
+    let polling_health = health_server.as_ref().map(health::HealthServer::reporter);
+    let listener_error_handler = Arc::new(move |listener_error| {
+        let polling_health = polling_health.clone();
+        async move {
+            if let Some(reporter) = polling_health {
+                reporter.mark_polling_error();
+            }
+            let detail = format!("{listener_error:?}");
+            if detail.contains("TerminatedByOtherGetUpdates") {
+                error!(
+                    ?listener_error,
+                    "Telegram polling 被同 Token 的其他实例抢占"
+                );
+            } else {
+                warn!(?listener_error, "Telegram update listener 暂时失败");
+            }
+        }
+    });
+    dispatcher
+        .dispatch_with_listener(listener, listener_error_handler)
         .await;
 
     Ok(())

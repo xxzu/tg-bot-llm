@@ -207,6 +207,17 @@ impl AppConfig {
             {
                 return Err("Firecrawl URL 必须使用 HTTPS 或本机地址".into());
             }
+            if self.agent.tools.enabled
+                && self.agent.tools.weather_enabled
+                && [
+                    &self.agent.tools.weather_geocoding_url,
+                    &self.agent.tools.weather_forecast_url,
+                ]
+                .iter()
+                .any(|url| !url.starts_with("https://") && !is_local_websearch_url(url))
+            {
+                return Err("天气服务 URL 必须使用 HTTPS 或本机地址".into());
+            }
             let resolver = &self.agent.tools;
             if (resolver.member_resolver_api_id == 0)
                 != resolver.member_resolver_api_hash.trim().is_empty()
@@ -404,7 +415,7 @@ mod tests {
         assert!((cfg.bayes_spam.probability_threshold - 0.94).abs() < f64::EPSILON);
         assert!(cfg.bot_guard.enabled);
         assert_eq!(cfg.bot_guard.grace_sec, 300);
-        assert!((cfg.performance.stream_edit_interval_sec - 0.35).abs() < f64::EPSILON);
+        assert!((cfg.performance.stream_edit_interval_sec - 0.5).abs() < f64::EPSILON);
         assert_eq!(cfg.agent.backend.name, "openai");
         assert_eq!(
             cfg.ml.embeddings.model_id,

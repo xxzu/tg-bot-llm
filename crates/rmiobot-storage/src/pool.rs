@@ -1,7 +1,11 @@
 use anyhow::{anyhow, Context, Result};
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 static SQLITE_VEC_REGISTER_RESULT: OnceLock<i32> = OnceLock::new();
 
@@ -14,9 +18,10 @@ pub struct StoragePools {
 pub async fn connect_main(database_url: &str) -> Result<SqlitePool> {
     register_sqlite_vec()?;
     ensure_sqlite_parent(database_url)?;
+    let options = production_sqlite_options(database_url)?;
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(database_url)
+        .connect_with(options)
         .await
         .with_context(|| format!("连接主数据库失败: {database_url}"))?;
     sqlx::migrate!("./migrations")
@@ -53,9 +58,10 @@ fn register_sqlite_vec() -> Result<()> {
 
 pub async fn connect_bayes(database_url: &str) -> Result<SqlitePool> {
     ensure_sqlite_parent(database_url)?;
+    let options = production_sqlite_options(database_url)?;
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(database_url)
+        .connect_with(options)
         .await
         .with_context(|| format!("连接 bayes 数据库失败: {database_url}"))?;
     sqlx::migrate!("./migrations_bayes")
@@ -63,6 +69,14 @@ pub async fn connect_bayes(database_url: &str) -> Result<SqlitePool> {
         .await
         .context("bayes migration 失败")?;
     Ok(pool)
+}
+
+fn production_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions> {
+    Ok(SqliteConnectOptions::from_str(database_url)
+        .with_context(|| format!("解析 SQLite URL 失败: {database_url}"))?
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5)))
 }
 
 pub async fn connect_all(main_url: &str, bayes_url: &str) -> Result<StoragePools> {

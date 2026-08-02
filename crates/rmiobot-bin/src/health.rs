@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use rmiobot_config::HealthConfig;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -10,6 +11,7 @@ use tracing::{debug, warn};
 
 pub struct HealthServer {
     ready: Arc<AtomicBool>,
+    last_polling_error_epoch_sec: Arc<AtomicU64>,
     address: SocketAddr,
     task: JoinHandle<()>,
 }
@@ -26,13 +28,20 @@ impl HealthServer {
         let address = listener.local_addr()?;
         let ready = Arc::new(AtomicBool::new(false));
         let shared_ready = Arc::clone(&ready);
+        let last_polling_error_epoch_sec = Arc::new(AtomicU64::new(0));
+        let shared_polling_error = Arc::clone(&last_polling_error_epoch_sec);
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let ready = Arc::clone(&shared_ready);
+                        let last_polling_error = Arc::clone(&shared_polling_error);
                         tokio::spawn(async move {
-                            if let Err(error) = respond(stream, ready.load(Ordering::Relaxed)).await
+                            let application_ready = ready.load(Ordering::Acquire);
+                            let polling_healthy =
+                                polling_is_healthy(last_polling_error.load(Ordering::Acquire));
+                            if let Err(error) =
+                                respond(stream, application_ready && polling_healthy).await
                             {
                                 debug!(?error, "health request failed");
                             }
@@ -44,6 +53,7 @@ impl HealthServer {
         });
         Ok(Some(Self {
             ready,
+            last_polling_error_epoch_sec,
             address,
             task,
         }))
@@ -53,9 +63,41 @@ impl HealthServer {
         self.ready.store(true, Ordering::Release);
     }
 
+    pub fn reporter(&self) -> HealthReporter {
+        HealthReporter {
+            last_polling_error_epoch_sec: Arc::clone(&self.last_polling_error_epoch_sec),
+        }
+    }
+
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+}
+
+#[derive(Clone)]
+pub struct HealthReporter {
+    last_polling_error_epoch_sec: Arc<AtomicU64>,
+}
+
+impl HealthReporter {
+    pub fn mark_polling_error(&self) {
+        self.last_polling_error_epoch_sec
+            .store(now_epoch_sec(), Ordering::Release);
+    }
+}
+
+const POLLING_RECOVERY_GRACE: Duration = Duration::from_secs(90);
+
+fn now_epoch_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn polling_is_healthy(last_error_epoch_sec: u64) -> bool {
+    last_error_epoch_sec == 0
+        || now_epoch_sec().saturating_sub(last_error_epoch_sec) > POLLING_RECOVERY_GRACE.as_secs()
 }
 
 impl Drop for HealthServer {
@@ -131,5 +173,9 @@ mod tests {
         assert!(get(server.address(), "/health")
             .await
             .starts_with("HTTP/1.1 200"));
+        server.reporter().mark_polling_error();
+        assert!(get(server.address(), "/health")
+            .await
+            .starts_with("HTTP/1.1 503"));
     }
 }

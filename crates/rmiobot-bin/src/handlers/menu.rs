@@ -1022,6 +1022,7 @@ async fn tools_status(chat_id: ChatId, state: &AppState) -> String {
         "🌐 Agent 工具状态\n\n\
          Agent 工具总开关：{}\n\
          当前时间：可用\n\
+         天气查询：{}\n\
          WebFetch：{}\n\
          WebSearch：{}\n\
          群历史检索：{}（RAG：{}）\n\
@@ -1030,6 +1031,7 @@ async fn tools_status(chat_id: ChatId, state: &AppState) -> String {
          只有总开关及对应子开关均开启时工具才会执行。\
          群管理员可通过 /config 调整本群网络工具。",
         on_off(tools.enabled),
+        on_off(tools.enabled && tools.weather_enabled),
         on_off(tools.enabled && tools.webfetch_enabled),
         on_off(tools.enabled && websearch_ready),
         on_off(tools.enabled && tools.group_history_enabled),

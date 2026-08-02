@@ -162,6 +162,12 @@ pub struct AgentToolsConfig {
     pub websearch_api_key: String,
     #[serde(default = "default_websearch_max_results")]
     pub websearch_max_results: u32,
+    #[serde(default = "default_true")]
+    pub weather_enabled: bool,
+    #[serde(default = "default_weather_geocoding_url")]
+    pub weather_geocoding_url: String,
+    #[serde(default = "default_weather_forecast_url")]
+    pub weather_forecast_url: String,
     #[serde(default)]
     pub firecrawl_enabled: bool,
     #[serde(default = "default_firecrawl_url")]
@@ -187,6 +193,9 @@ impl Default for AgentToolsConfig {
             websearch_url: String::new(),
             websearch_api_key: String::new(),
             websearch_max_results: default_websearch_max_results(),
+            weather_enabled: true,
+            weather_geocoding_url: default_weather_geocoding_url(),
+            weather_forecast_url: default_weather_forecast_url(),
             firecrawl_enabled: false,
             firecrawl_url: default_firecrawl_url(),
             firecrawl_api_key: String::new(),
@@ -199,6 +208,14 @@ impl Default for AgentToolsConfig {
 
 fn default_websearch_max_results() -> u32 {
     5
+}
+
+fn default_weather_geocoding_url() -> String {
+    "https://geocoding-api.open-meteo.com/v1/search".to_string()
+}
+
+fn default_weather_forecast_url() -> String {
+    "https://api.open-meteo.com/v1/forecast".to_string()
 }
 
 fn default_firecrawl_url() -> String {

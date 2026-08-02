@@ -163,6 +163,18 @@ fn build_tools_payload(tools: &[ToolSpec]) -> Vec<Value> {
         .collect()
 }
 
+fn tool_call_limit(tool_name: &str) -> u32 {
+    match tool_name {
+        "weather" | "newssearch" => 1,
+        "websearch" => 2,
+        _ => u32::MAX,
+    }
+}
+
+fn limited_tool_output(tool_name: &str, limit: u32) -> String {
+    format!("本轮 {tool_name} 已达到 {limit} 次调用上限。请根据已有工具结果回答，不要继续搜索。")
+}
+
 /// 一条历史消息（user / assistant 交替），用于多轮上下文注入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryTurn {
@@ -247,22 +259,27 @@ pub async fn run_tool_loop(
     });
 
     let tools_payload = build_tools_payload(req.tools);
-    let rounds = req.max_rounds.max(1);
+    let tool_rounds = req.max_rounds.max(1);
+    let total_rounds = tool_rounds.saturating_add(1);
     let url = req.url;
     let api_key = req.api_key;
     let model = req.model;
     let timeout_sec = req.timeout_sec;
     let mut tool_executed = false;
+    let mut tool_call_counts = BTreeMap::<String, u32>::new();
 
-    for round_i in 0..rounds {
-        let body = serde_json::json!({
+    for round_i in 0..total_rounds {
+        let finalization_round = round_i == tool_rounds;
+        let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
-            "tools": tools_payload,
-            "tool_choice": "auto",
             "stream": false,
             "max_tokens": MAX_OUTPUT_TOKENS,
         });
+        if !finalization_round {
+            body["tools"] = Value::Array(tools_payload.clone());
+            body["tool_choice"] = Value::String("auto".into());
+        }
 
         let fut = apply_provider_auth(http.post(url), api_key)
             .json(&body)
@@ -337,6 +354,11 @@ pub async fn run_tool_loop(
             .clone()
             .or_else(|| legacy_tool_call.map(|call| vec![call]))
         {
+            if finalization_round {
+                return Err(ToolLoopError::Tool(
+                    "最终总结轮仍返回工具调用，已拒绝继续执行".into(),
+                ));
+            }
             messages.push(ChatMessage {
                 role: "assistant".into(),
                 content: msg.content.clone(),
@@ -345,6 +367,18 @@ pub async fn run_tool_loop(
             });
             for tc in tool_calls {
                 let tool_name = tc.function.name.clone();
+                let limit = tool_call_limit(&tool_name);
+                let count = tool_call_counts.entry(tool_name.clone()).or_default();
+                if *count >= limit {
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(limited_tool_output(&tool_name, limit)),
+                        tool_calls: None,
+                        tool_call_id: Some(tc.id),
+                    });
+                    continue;
+                }
+                *count += 1;
                 let started = Instant::now();
                 let execution = executor(tool_name.clone(), tc.function.arguments.clone()).await;
                 match &execution {
@@ -377,7 +411,7 @@ pub async fn run_tool_loop(
             return Ok(content.trim().to_string());
         }
 
-        if round_i == rounds - 1 {
+        if round_i == total_rounds - 1 {
             break;
         }
         messages.push(ChatMessage {
@@ -592,7 +626,7 @@ fn recover_safe_tool_output(
 }
 
 fn supports_direct_tool_fallback(tool_name: &str) -> bool {
-    matches!(tool_name, "current_time" | "newssearch" | "websearch")
+    matches!(tool_name, "current_time" | "weather")
 }
 
 fn looks_like_legacy_tool_prefix(content: &str) -> bool {
@@ -799,20 +833,25 @@ pub async fn run_tool_loop_stream(
     });
 
     let tools_payload = build_tools_payload(req.tools);
-    let rounds = req.max_rounds.max(1);
+    let tool_rounds = req.max_rounds.max(1);
+    let total_rounds = tool_rounds.saturating_add(1);
     let mut tool_executed = false;
     let mut visible_output = String::new();
     let mut safe_tool_output = None;
+    let mut tool_call_counts = BTreeMap::<String, u32>::new();
 
-    for round in 0..rounds {
-        let body = serde_json::json!({
+    for round in 0..total_rounds {
+        let finalization_round = round == tool_rounds;
+        let mut body = serde_json::json!({
             "model": req.model,
             "messages": messages,
-            "tools": tools_payload,
-            "tool_choice": "auto",
             "stream": true,
             "max_tokens": MAX_OUTPUT_TOKENS,
         });
+        if !finalization_round {
+            body["tools"] = Value::Array(tools_payload.clone());
+            body["tool_choice"] = Value::String("auto".into());
+        }
         let send = apply_provider_auth(http.post(req.url), req.api_key)
             .json(&body)
             .send();
@@ -864,6 +903,13 @@ pub async fn run_tool_loop_stream(
         .await
         .map_err(|error| recover_safe_tool_output(error, &visible_output, &safe_tool_output))?;
         if !streamed.tool_calls.is_empty() {
+            if finalization_round {
+                return Err(recover_safe_tool_output(
+                    ToolLoopError::Tool("最终总结轮仍返回工具调用，已拒绝继续执行".into()),
+                    &visible_output,
+                    &safe_tool_output,
+                ));
+            }
             messages.push(ChatMessage {
                 role: "assistant".into(),
                 content: if streamed.content.is_empty() {
@@ -876,6 +922,18 @@ pub async fn run_tool_loop_stream(
             });
             for tool_call in streamed.tool_calls {
                 let tool_name = tool_call.function.name.clone();
+                let limit = tool_call_limit(&tool_name);
+                let count = tool_call_counts.entry(tool_name.clone()).or_default();
+                if *count >= limit {
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(limited_tool_output(&tool_name, limit)),
+                        tool_calls: None,
+                        tool_call_id: Some(tool_call.id),
+                    });
+                    continue;
+                }
+                *count += 1;
                 let started = Instant::now();
                 let execution =
                     executor(tool_name.clone(), tool_call.function.arguments.clone()).await;
@@ -911,7 +969,7 @@ pub async fn run_tool_loop_stream(
         if !streamed.content.trim().is_empty() {
             return Ok(streamed.content.trim().to_string());
         }
-        if round + 1 < rounds {
+        if round + 1 < total_rounds {
             messages.push(ChatMessage {
                 role: "user".into(),
                 content: Some("请用简短中文回复用户；若已执法完毕请说明结果。".into()),
@@ -1418,7 +1476,7 @@ mod tests {
                     "message": { "content": null, "tool_calls": tool_call }
                 }]
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
 
@@ -1832,7 +1890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_news_tool_returns_safe_output_when_final_model_round_fails() {
+    async fn streamed_news_tool_does_not_expose_raw_output_when_final_model_round_fails() {
         let server = MockServer::start().await;
         let tool_stream = complete_sse(&[serde_json::json!({
             "tool_calls": [{
@@ -1879,10 +1937,14 @@ mod tests {
         .await
         .expect_err("safe tool output should be returned to dispatcher");
 
-        assert!(matches!(
-            error,
-            ToolLoopError::SafeToolOutput { output, .. }
-                if output.contains("https://example.com/news")
-        ));
+        assert!(matches!(error, ToolLoopError::Tool(_)));
+    }
+
+    #[test]
+    fn only_structured_read_only_tools_support_direct_fallback() {
+        assert!(supports_direct_tool_fallback("current_time"));
+        assert!(supports_direct_tool_fallback("weather"));
+        assert!(!supports_direct_tool_fallback("websearch"));
+        assert!(!supports_direct_tool_fallback("newssearch"));
     }
 }

@@ -4,14 +4,7 @@
 const TELEGRAM_MAX_LEN: usize = 4096;
 
 pub fn ensure_telegram_text(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.len() <= TELEGRAM_MAX_LEN {
-        return trimmed.to_string();
-    }
-    trimmed.chars().take(TELEGRAM_MAX_LEN).collect()
+    text.trim().to_string()
 }
 
 /// 按行优先拆成 <=4096 的块；首块尽量接近 threshold（对标 `_split_for_stream`）。
@@ -20,45 +13,40 @@ pub fn split_for_stream(text: &str, threshold: usize) -> Vec<String> {
     if content.is_empty() {
         return Vec::new();
     }
-    if content.len() <= threshold {
+    let total_chars = content.chars().count();
+    if total_chars <= threshold.min(TELEGRAM_MAX_LEN) {
         return vec![content];
     }
 
-    let lines: Vec<&str> = content.split('\n').collect();
-    let mut chunks: Vec<String> = Vec::new();
-    let mut chunk = String::new();
-    let mut first_limit = threshold;
-
-    for line in lines {
+    let chars: Vec<char> = content.chars().collect();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
         let limit = if chunks.is_empty() {
-            first_limit
+            threshold.clamp(1, TELEGRAM_MAX_LEN)
         } else {
             TELEGRAM_MAX_LEN
         };
-        let candidate = if chunk.is_empty() {
-            format!("{line}\n")
+        let hard_end = (start + limit).min(chars.len());
+        let end = if hard_end == chars.len() {
+            hard_end
         } else {
-            format!("{chunk}{line}\n")
+            chars[start..hard_end]
+                .iter()
+                .rposition(|ch| *ch == '\n')
+                .filter(|offset| *offset > 0)
+                .map_or(hard_end, |offset| start + offset)
         };
-        if candidate.trim_end_matches('\n').len() > limit && !chunk.is_empty() {
-            chunks.push(chunk.trim_end().to_string());
-            chunk = format!("{line}\n");
-            first_limit = TELEGRAM_MAX_LEN;
-        } else {
-            chunk = candidate;
+        let chunk: String = chars[start..end].iter().collect();
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk.trim().to_string());
+        }
+        start = end;
+        while start < chars.len() && chars[start] == '\n' {
+            start += 1;
         }
     }
-
-    if chunk.trim().is_empty() {
-        if chunks.is_empty() {
-            vec![content.chars().take(TELEGRAM_MAX_LEN).collect()]
-        } else {
-            chunks
-        }
-    } else {
-        chunks.push(chunk.trim_end().to_string());
-        chunks
-    }
+    chunks
 }
 
 /// 是否应触发占位消息编辑（节流）。
@@ -84,7 +72,7 @@ pub fn stream_preview(full: &str, _split_threshold: usize) -> String {
 
 /// 流式结束后是否需要分多条发送。
 pub fn needs_finalize_split(full: &str, split_threshold: usize) -> bool {
-    full.len() > split_threshold
+    full.chars().count() > split_threshold
 }
 
 #[cfg(test)]
@@ -126,8 +114,19 @@ mod tests {
     }
 
     #[test]
-    fn ensure_truncates_over_4096() {
+    fn ensure_preserves_long_output_for_splitting() {
         let big = "字".repeat(5000);
-        assert_eq!(ensure_telegram_text(&big).chars().count(), TELEGRAM_MAX_LEN);
+        assert_eq!(ensure_telegram_text(&big).chars().count(), 5000);
+        let chunks = split_for_stream(&big, 2000);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.chars().count())
+                .sum::<usize>(),
+            5000
+        );
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.chars().count() <= TELEGRAM_MAX_LEN));
     }
 }

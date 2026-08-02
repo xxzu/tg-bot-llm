@@ -7,6 +7,29 @@ use crate::tool_loop::HistoryTurn;
 use std::collections::HashMap;
 
 pub fn validate_model_output(text: &str, max_chars: usize) -> Result<(), String> {
+    validate_model_output_prefix(text, max_chars)?;
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() >= 20 {
+        let mut counts = HashMap::new();
+        for line in &lines {
+            *counts.entry(*line).or_insert(0usize) += 1;
+        }
+        let repeated = counts.values().copied().max().unwrap_or(0);
+        if repeated >= 8 && repeated * 3 >= lines.len() {
+            return Err("模型输出包含大量重复行".into());
+        }
+    }
+
+    Ok(())
+}
+
+/// 可在 SSE 每个增量到达时执行的前缀校验；不会把尚未完成的 Markdown 等中间态误判。
+pub fn validate_model_output_prefix(text: &str, max_chars: usize) -> Result<(), String> {
     let chars = text.chars().count();
     if chars == 0 {
         return Err("模型返回空内容".into());
@@ -38,22 +61,6 @@ pub fn validate_model_output(text: &str, max_chars: usize) -> Result<(), String>
         .find(|marker| lowered.matches(**marker).count() >= 3)
     {
         return Err(format!("模型输出出现退化片段 `{marker}`"));
-    }
-
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.len() >= 20 {
-        let mut counts = HashMap::new();
-        for line in &lines {
-            *counts.entry(*line).or_insert(0usize) += 1;
-        }
-        let repeated = counts.values().copied().max().unwrap_or(0);
-        if repeated >= 8 && repeated * 3 >= lines.len() {
-            return Err("模型输出包含大量重复行".into());
-        }
     }
 
     Ok(())
@@ -101,6 +108,13 @@ mod tests {
     #[test]
     fn accepts_normal_reply() {
         assert!(validate_model_output("喵～我在，有什么事？", 1_000).is_ok());
+    }
+
+    #[test]
+    fn prefix_guard_rejects_length_and_internal_markers() {
+        assert!(validate_model_output_prefix("1234", 3).is_err());
+        assert!(validate_model_output_prefix("safe <tool_call", 1_000).is_err());
+        assert!(validate_model_output_prefix("**尚未闭合", 1_000).is_ok());
     }
 
     #[test]
