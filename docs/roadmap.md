@@ -81,7 +81,7 @@ gantt
 | 任务 | 说明 |
 |------|------|
 | user_data / chat_data 表 | 对齐 spec schema |
-| `/config` inline 面板 | ai_reply 等开关 |
+| `/config` inline 面板 | ai_reply、回复其他机器人等开关 |
 | MessageCache middleware | 供词云/检索 |
 | 流式回复 + 长文分条 | stream_split_threshold |
 | multi-segment output | output_policy |
@@ -166,7 +166,8 @@ gantt
 | 任务 | 说明 |
 |------|------|
 | ✅ 群历史混合检索 | 远程 embeddings + FTS5 + sqlite-vec 回退 + TurboVec 主索引 |
-| Embeddings + sticker 检索 | 复用 `EmbeddingModel` 与向量存储 |
+| ✅ Sticker 学习/理解/发送 | 当前聊天隔离的元数据与视觉描述检索；embedding 后续增强 |
+| Embeddings + sticker 向量检索 | 复用 `EmbeddingModel` 与向量存储 |
 | Webhook 部署 | teloxide axum |
 | PostgreSQL 支持 | 高并发 |
 | Health / metrics | kmua health |

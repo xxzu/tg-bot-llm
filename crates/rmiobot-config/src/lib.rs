@@ -6,6 +6,7 @@ pub use model::{
     AgentConfig, AgentModelConfig, AgentProviderConfig, AgentToolsConfig, AppConfig,
     BayesSpamConfig, BotGuardConfig, HealthConfig, MlConfig, MlEmbeddingsConfig,
     MlFollowUpJudgeConfig, PerformanceConfig, ProviderRoutingConfig, RagConfig, RuntimeConfig,
+    TelegramConfig,
 };
 
 use figment::{
@@ -26,33 +27,11 @@ pub enum ConfigError {
 }
 
 impl AppConfig {
-    pub fn effective_token(&self) -> Result<&str, String> {
-        if self.runtime.mode == "production" {
-            if !self.runtime.use_production_token {
-                return Err(
-                    "production 模式必须显式设置 use_production_token=true；灰度请使用 mode=gray"
-                        .into(),
-                );
-            }
-            if self.runtime.gray_validation_receipt.trim() != "GRAY_VALIDATED" {
-                return Err(
-                    "正式 Token 已锁定：完成灰度清单后设置 gray_validation_receipt=GRAY_VALIDATED"
-                        .into(),
-                );
-            }
-            if self.production_token.trim().is_empty() {
-                return Err("production 模式要求 production_token 非空".into());
-            }
-            Ok(self.production_token.trim())
+    pub fn telegram_token(&self) -> Result<&str, String> {
+        if self.telegram.token.trim().is_empty() {
+            Err("Telegram Bot Token 未设置（telegram.token 或 RMIOBOT__TELEGRAM__TOKEN）".into())
         } else {
-            if self.runtime.use_production_token {
-                return Err("正式 Token 只能在 runtime.mode=production 时启用".into());
-            }
-            if self.token.trim().is_empty() {
-                Err("灰度 token 未设置（token 或 RMIOBOT__TOKEN）".into())
-            } else {
-                Ok(self.token.trim())
-            }
+            Ok(self.telegram.token.trim())
         }
     }
 
@@ -63,7 +42,7 @@ impl AppConfig {
         ) {
             return Err("runtime.mode 仅支持 development、gray 或 production".into());
         }
-        self.effective_token()?;
+        self.telegram_token()?;
         if self.agent.enabled {
             if self.agent.max_output_tokens == 0 {
                 return Err("agent.max_output_tokens 必须大于 0".into());
@@ -135,16 +114,6 @@ impl AppConfig {
             {
                 return Err("agent.default_model 必须存在于 agent.models 列表中".into());
             }
-            if !self.agent.tool_model.trim().is_empty()
-                && !self.agent.models.is_empty()
-                && !self
-                    .agent
-                    .models
-                    .iter()
-                    .any(|model| model.id == self.agent.tool_model)
-            {
-                return Err("agent.tool_model 必须存在于 agent.models 列表中".into());
-            }
             if !self.agent.models.is_empty()
                 && self
                     .agent
@@ -153,6 +122,17 @@ impl AppConfig {
                     .any(|fallback| !self.agent.models.iter().any(|model| model.id == *fallback))
             {
                 return Err("agent.fallback_models 中的模型必须存在于 agent.models 列表中".into());
+            }
+            if !self.agent.vision_model.trim().is_empty()
+                && !self
+                    .agent
+                    .models
+                    .iter()
+                    .any(|model| model.id == self.agent.vision_model && model.vision)
+            {
+                return Err(
+                    "agent.vision_model 必须引用 agent.models 中 vision=true 的模型".into(),
+                );
             }
             if self
                 .agent
@@ -277,7 +257,6 @@ impl AppConfig {
     pub fn load_from_paths(paths: &[&Path]) -> Result<Self, ConfigError> {
         let mut figment = Figment::new();
         let mut backend = AgentProviderConfig::default();
-        let mut secrets_env_file = String::new();
 
         for path in paths {
             let resolved = resolve_path(path);
@@ -286,9 +265,6 @@ impl AppConfig {
                     .map_err(|e| ConfigError::Toml(format!("{}: {e}", resolved.display())))?;
                 let value: toml::Value = toml::from_str(&source)
                     .map_err(|e| ConfigError::Toml(format!("{}: {e}", resolved.display())))?;
-                if let Some(path) = value.get("secrets_env_file").and_then(toml::Value::as_str) {
-                    secrets_env_file = path.to_string();
-                }
                 if let Some(agent) = value.get("agent") {
                     for (key, target) in [
                         ("name", &mut backend.name),
@@ -323,11 +299,6 @@ impl AppConfig {
         if backend.api_type.is_empty() {
             backend.api_type = "chat_completions".into();
         }
-        if !secrets_env_file.trim().is_empty() {
-            dotenvy::from_path(secrets_env_file.trim()).map_err(|error| {
-                ConfigError::Toml(format!("加载 secrets_env_file 失败: {error}"))
-            })?;
-        }
         figment = figment.merge(Env::prefixed("RMIOBOT__").split("__"));
 
         let mut config: AppConfig = figment
@@ -350,8 +321,7 @@ impl AppConfig {
                 ConfigError::Toml("RMIOBOT__AGENT__BACKEND__PRIORITY 必须是非负的 32 位整数".into())
             })?;
         }
-        config.token = resolve_secret_reference(&config.token)?;
-        config.production_token = resolve_secret_reference(&config.production_token)?;
+        config.telegram.token = resolve_secret_reference(&config.telegram.token)?;
         backend.api_key = resolve_secret_reference(&backend.api_key)?;
         for provider in &mut config.agent.providers {
             provider.api_key = resolve_secret_reference(&provider.api_key)?;
@@ -430,7 +400,7 @@ mod tests {
     fn validate_requires_token_when_enabled_agent_needs_provider() {
         let mut cfg = AppConfig::load_example().expect("example");
         assert!(cfg.validate().is_err());
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         assert!(cfg.validate().is_err());
         cfg.agent.enabled = false;
         assert!(cfg.validate().is_ok());
@@ -439,7 +409,7 @@ mod tests {
     #[test]
     fn rag_requires_embeddings_and_configured_provider() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.enabled = false;
         cfg.rag.enabled = true;
         assert!(cfg
@@ -461,7 +431,7 @@ mod tests {
     #[test]
     fn production_rejects_placeholder_tools() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend = AgentProviderConfig {
             name: "openai".into(),
             url: "https://api.example.com/v1".into(),
@@ -470,9 +440,6 @@ mod tests {
             priority: 0,
         };
         cfg.runtime.mode = "production".into();
-        cfg.production_token = "production-token".into();
-        cfg.runtime.use_production_token = true;
-        cfg.runtime.gray_validation_receipt = "GRAY_VALIDATED".into();
         cfg.agent.tools.enabled = true;
         assert!(cfg
             .validate()
@@ -483,7 +450,7 @@ mod tests {
     #[test]
     fn production_baseline_is_valid() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend = AgentProviderConfig {
             name: "openai".into(),
             url: "https://api.example.com/v1".into(),
@@ -492,29 +459,22 @@ mod tests {
             priority: 0,
         };
         cfg.runtime.mode = "production".into();
-        cfg.production_token = "production-token".into();
-        cfg.runtime.use_production_token = true;
-        cfg.runtime.gray_validation_receipt = "GRAY_VALIDATED".into();
         cfg.agent.tools.enabled = false;
         cfg.validate().expect("production baseline");
     }
 
     #[test]
-    fn production_token_requires_gray_receipt() {
+    fn telegram_token_is_independent_from_runtime_mode() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "gray-token".into();
-        cfg.production_token = "production-token".into();
+        cfg.telegram.token = "single-token".into();
         cfg.runtime.mode = "production".into();
-        cfg.runtime.use_production_token = true;
-        assert!(cfg.effective_token().is_err());
-        cfg.runtime.gray_validation_receipt = "GRAY_VALIDATED".into();
-        assert_eq!(cfg.effective_token().expect("unlocked"), "production-token");
+        assert_eq!(cfg.telegram_token().expect("token"), "single-token");
     }
 
     #[test]
-    fn tool_model_must_be_in_allowed_models() {
+    fn legacy_tool_model_is_accepted_but_ignored_by_dispatch() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend = AgentProviderConfig {
             name: "openai".into(),
             url: "https://api.example.com/v1".into(),
@@ -523,16 +483,14 @@ mod tests {
             priority: 0,
         };
         cfg.agent.tool_model = "missing-tool-model".into();
-        assert!(cfg
-            .validate()
-            .expect_err("unknown tool model must fail")
-            .contains("tool_model"));
+        cfg.validate()
+            .expect("legacy tool_model remains compatible");
     }
 
     #[test]
     fn fallback_models_must_be_in_allowed_models() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend = AgentProviderConfig {
             name: "openai".into(),
             url: "https://api.example.com/v1".into(),
@@ -550,7 +508,7 @@ mod tests {
     #[test]
     fn validates_multi_provider_model_mapping() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend.api_key = "test-key".into();
         cfg.agent.providers = vec![AgentProviderConfig {
             name: "nvidia".into(),
@@ -564,16 +522,41 @@ mod tests {
             provider: "nvidia".into(),
             upstream_id: "stepfun-ai/step-3.7-flash".into(),
             label: "NVIDIA Fast".into(),
-            capabilities: vec!["chat".into(), "tools".into()],
+            vision: false,
         });
 
         cfg.validate().expect("multi-provider config");
     }
 
     #[test]
+    fn rejects_removed_model_capabilities_field() {
+        let error = toml::from_str::<AgentModelConfig>(
+            r#"
+id = "old-model"
+provider = "openai"
+capabilities = ["chat", "stream", "tools"]
+"#,
+        )
+        .expect_err("capabilities is intentionally not backwards compatible");
+        assert!(error.to_string().contains("capabilities"));
+    }
+
+    #[test]
+    fn vision_model_must_reference_a_vision_model() {
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.backend.api_key = "test-key".into();
+        cfg.agent.models[0].vision = false;
+        assert!(cfg
+            .validate()
+            .expect_err("non-vision override must fail")
+            .contains("vision=true"));
+    }
+
+    #[test]
     fn accepts_explicit_anonymous_provider_marker() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend.api_key = "test-key".into();
         cfg.agent.providers = vec![AgentProviderConfig {
             name: "anonymous".into(),
@@ -587,7 +570,7 @@ mod tests {
             provider: "anonymous".into(),
             upstream_id: "upstream-model".into(),
             label: "Anonymous Model".into(),
-            capabilities: vec!["chat".into()],
+            vision: false,
         });
         cfg.validate().expect("anonymous provider config");
     }
@@ -595,7 +578,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_provider_names() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend.api_key = "test-key".into();
         cfg.agent.providers = vec![AgentProviderConfig {
             name: "openai".into(),
@@ -614,7 +597,7 @@ mod tests {
     #[test]
     fn rejects_unknown_model_provider_and_duplicate_logical_ids() {
         let mut cfg = AppConfig::load_example().expect("example");
-        cfg.token = "test-token".into();
+        cfg.telegram.token = "test-token".into();
         cfg.agent.backend.api_key = "test-key".into();
         cfg.agent.models[0].provider = "missing".into();
         assert!(cfg
@@ -632,9 +615,11 @@ mod tests {
 
     #[test]
     fn resolves_env_references_for_every_provider_api_key() {
+        const TELEGRAM_ENV: &str = "RMIOBOT_TEST_TELEGRAM_TOKEN";
         const FIRST_ENV: &str = "RMIOBOT_TEST_PROVIDER_KEY_FIRST";
         const SECOND_ENV: &str = "RMIOBOT_TEST_PROVIDER_KEY_SECOND";
         const FIRECRAWL_ENV: &str = "RMIOBOT_TEST_FIRECRAWL_KEY";
+        std::env::set_var(TELEGRAM_ENV, "telegram-secret");
         std::env::set_var(FIRST_ENV, "first-secret");
         std::env::set_var(SECOND_ENV, "second-secret");
         std::env::set_var(FIRECRAWL_ENV, "firecrawl-secret");
@@ -647,7 +632,8 @@ mod tests {
             &path,
             format!(
                 r#"
-token = "test-token"
+[telegram]
+token = "env:{TELEGRAM_ENV}"
 
 [agent]
 enabled = true
@@ -679,12 +665,14 @@ firecrawl_api_key = "env:{FIRECRAWL_ENV}"
         .expect("write temp config");
 
         let cfg = AppConfig::load_from_paths(&[path.as_path()]).expect("load providers");
+        assert_eq!(cfg.telegram.token, "telegram-secret");
         assert_eq!(cfg.agent.providers[0].api_key, "first-secret");
         assert_eq!(cfg.agent.providers[1].api_key, "second-secret");
         assert_eq!(cfg.agent.tools.firecrawl_api_key, "firecrawl-secret");
         cfg.validate().expect("resolved providers validate");
 
         let _ = std::fs::remove_file(path);
+        std::env::remove_var(TELEGRAM_ENV);
         std::env::remove_var(FIRST_ENV);
         std::env::remove_var(SECOND_ENV);
         std::env::remove_var(FIRECRAWL_ENV);

@@ -3,6 +3,7 @@
 mod client;
 mod dispatcher;
 mod history;
+mod invoker;
 mod model_health;
 mod model_selection;
 mod output_guard;
@@ -11,17 +12,14 @@ mod stream;
 mod tool_loop;
 mod tools;
 
-pub use client::{LlmChatRequest, LlmError, OpenAiClient, RoutedLlmError};
-pub use dispatcher::{
-    build_dispatcher, build_dispatcher_with_history, build_dispatcher_with_runtime,
-    build_dispatcher_with_runtime_client, LlmDispatcher,
-};
 pub use history::{compress_history, HistoryProvider, HistorySearchQuery, HistorySearchResult};
-pub use model_health::{ModelHealthRegistry, ModelHealthStatus};
+pub use invoker::{InvocationError, LlmRuntime};
+pub(crate) use model_health::ModelHealthRegistry;
+pub use model_health::ModelHealthStatus;
 pub use model_selection::ModelSelector;
-pub use provider_router::{
-    FailureDisposition, ModelTarget, ProviderFailure, ProviderHealthSnapshot, ProviderLease,
-    ProviderRouter, ProviderUnavailable, RouteError,
+pub use provider_router::ProviderHealthSnapshot;
+pub(crate) use provider_router::{
+    ModelTarget, ProviderFailure, ProviderRouter, ProviderUnavailable,
 };
 pub use stream::{parse_sse_line, SseDecoder, SseEvent};
 pub use tool_loop::{
@@ -30,5 +28,5 @@ pub use tool_loop::{
 };
 pub use tools::{
     build_executor, build_executor_with_context, build_tool_specs, build_tool_specs_with_runtime,
-    truncate_fetch_body, ModerationRuntime, ToolExecutionContext,
+    truncate_fetch_body, ModerationRuntime, StickerRuntime, ToolExecutionContext,
 };

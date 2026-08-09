@@ -11,7 +11,7 @@ use rmiobot_spam::{BayesSpamConfig as SpamRuntimeConfig, BayesSpamDetector};
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-use crate::dispatch::ResponseDispatcher;
+use crate::dispatch::LlmInvoker;
 use crate::follow_up::FollowUpStore;
 use crate::pre_gate::{pre_gate, PreGateDeps, PreGateMessageOpts};
 use crate::present::{present_plan, record_present_side_effects};
@@ -23,7 +23,7 @@ pub struct ChatPipeline {
     follow_up_enabled: bool,
     follow_up_llm_judge: bool,
     store: Arc<FollowUpStore>,
-    dispatcher: Arc<dyn ResponseDispatcher>,
+    invoker: Arc<dyn LlmInvoker>,
     judge: Arc<dyn FollowUpJudge>,
     pre_gate: PreGateDeps,
 }
@@ -38,13 +38,13 @@ fn spam_runtime_config(cfg: &BayesSpamConfig) -> SpamRuntimeConfig {
 }
 
 impl ChatPipeline {
-    pub fn new(config: &AppConfig, dispatcher: Arc<dyn ResponseDispatcher>) -> Self {
-        Self::with_judge(config, dispatcher, Arc::new(rmiobot_core::FailOpenJudge))
+    pub fn new(config: &AppConfig, invoker: Arc<dyn LlmInvoker>) -> Self {
+        Self::with_judge(config, invoker, Arc::new(rmiobot_core::FailOpenJudge))
     }
 
     pub fn with_judge(
         config: &AppConfig,
-        dispatcher: Arc<dyn ResponseDispatcher>,
+        invoker: Arc<dyn LlmInvoker>,
         judge: Arc<dyn FollowUpJudge>,
     ) -> Self {
         let detector = BayesSpamDetector::with_seeds(spam_runtime_config(&config.bayes_spam));
@@ -53,7 +53,7 @@ impl ChatPipeline {
             follow_up_enabled: config.agent.follow_up_enabled,
             follow_up_llm_judge: config.performance.follow_up_llm_judge,
             store: Arc::new(FollowUpStore::new()),
-            dispatcher,
+            invoker,
             judge,
             pre_gate: Self::build_pre_gate_deps(config, Arc::new(detector)),
         }
@@ -66,7 +66,7 @@ impl ChatPipeline {
 
     pub fn with_bayes_detector(
         config: &AppConfig,
-        dispatcher: Arc<dyn ResponseDispatcher>,
+        invoker: Arc<dyn LlmInvoker>,
         judge: Arc<dyn FollowUpJudge>,
         detector: Arc<BayesSpamDetector>,
     ) -> Self {
@@ -75,7 +75,7 @@ impl ChatPipeline {
             follow_up_enabled: config.agent.follow_up_enabled,
             follow_up_llm_judge: config.performance.follow_up_llm_judge,
             store: Arc::new(FollowUpStore::new()),
-            dispatcher,
+            invoker,
             judge,
             pre_gate: Self::build_pre_gate_deps(config, detector),
         }
@@ -83,7 +83,7 @@ impl ChatPipeline {
 
     pub fn with_store(
         config: &AppConfig,
-        dispatcher: Arc<dyn ResponseDispatcher>,
+        invoker: Arc<dyn LlmInvoker>,
         judge: Arc<dyn FollowUpJudge>,
         store: Arc<FollowUpStore>,
     ) -> Self {
@@ -93,7 +93,7 @@ impl ChatPipeline {
             follow_up_enabled: config.agent.follow_up_enabled,
             follow_up_llm_judge: config.performance.follow_up_llm_judge,
             store,
-            dispatcher,
+            invoker,
             judge,
             pre_gate: Self::build_pre_gate_deps(config, Arc::new(detector)),
         }
@@ -101,7 +101,7 @@ impl ChatPipeline {
 
     pub fn with_pre_gate(
         config: &AppConfig,
-        dispatcher: Arc<dyn ResponseDispatcher>,
+        invoker: Arc<dyn LlmInvoker>,
         judge: Arc<dyn FollowUpJudge>,
         store: Arc<FollowUpStore>,
         pre_gate: PreGateDeps,
@@ -111,7 +111,7 @@ impl ChatPipeline {
             follow_up_enabled: config.agent.follow_up_enabled,
             follow_up_llm_judge: config.performance.follow_up_llm_judge,
             store,
-            dispatcher,
+            invoker,
             judge,
             pre_gate,
         }
@@ -253,7 +253,7 @@ impl ChatPipeline {
             }
         }
 
-        let dispatch = self.dispatcher.dispatch_stream(&ctx, stream_tx).await;
+        let dispatch = self.invoker.invoke_stream(&ctx, stream_tx).await;
         let mut rng = pipeline_rng(&ctx);
         let _plan = present_plan(
             &ctx,
@@ -310,7 +310,7 @@ fn truncate500(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch::MockDispatcher;
+    use crate::dispatch::MockLlmInvoker;
     use async_trait::async_trait;
     use rmiobot_core::{ChatType, JudgeSource, RelevanceVerdict};
     struct IrrelevantJudge;
@@ -343,6 +343,8 @@ mod tests {
             message_text: text.into(),
             reply_to_message_id: None,
             reply_to_user_id: None,
+            reply_to_sender_name: None,
+            reply_to_message_text: None,
             operator_is_anonymous_admin: false,
             has_voice: false,
             is_reply_to_bot: false,
@@ -361,7 +363,7 @@ mod tests {
     #[tokio::test]
     async fn spam_pre_gate_blocks_ai() {
         let cfg = test_config();
-        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("should not send")));
+        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("should not send")));
         let mut ctx = sample_ctx(100, 1, 1, "加微信刷单日赚");
         ctx.is_mention = true;
 
@@ -373,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_mention_dispatches() {
         let cfg = test_config();
-        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("ai reply")));
+        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("ai reply")));
         let mut ctx = sample_ctx(100, 1, 1, "hi");
         ctx.is_mention = true;
 
@@ -386,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn none_trigger_not_handled() {
         let cfg = test_config();
-        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("x")));
+        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("x")));
         let ctx = sample_ctx(100, 1, 1, "random chat");
 
         let outcome = pipeline.process(ctx).await;
@@ -396,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn ai_off_explicit_uses_simple_reply() {
         let cfg = test_config();
-        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("ai")));
+        let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("ai")));
         let mut ctx = sample_ctx(100, 1, 1, "你好呀");
         ctx.is_mention = true;
 
@@ -414,7 +416,7 @@ mod tests {
 
         let pipeline = ChatPipeline::with_store(
             &cfg,
-            Arc::new(MockDispatcher::new("ai")),
+            Arc::new(MockLlmInvoker::new("ai")),
             Arc::new(rmiobot_core::FailOpenJudge),
             store,
         );
@@ -434,7 +436,7 @@ mod tests {
 
         let pipeline = ChatPipeline::with_store(
             &cfg,
-            Arc::new(MockDispatcher::new("should not send")),
+            Arc::new(MockLlmInvoker::new("should not send")),
             Arc::new(IrrelevantJudge),
             store,
         );
@@ -455,7 +457,7 @@ mod tests {
 
         let pipeline = ChatPipeline::with_store(
             &cfg,
-            Arc::new(MockDispatcher::new("follow up reply")),
+            Arc::new(MockLlmInvoker::new("follow up reply")),
             Arc::new(rmiobot_core::FailOpenJudge),
             store,
         );

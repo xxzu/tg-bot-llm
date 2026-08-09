@@ -3,25 +3,25 @@ use rmiobot_core::{DispatchResult, IncomingChatContext, ReplyDeliveryMode};
 use tokio::sync::mpsc;
 
 #[async_trait]
-pub trait ResponseDispatcher: Send + Sync {
-    async fn dispatch(&self, ctx: &IncomingChatContext) -> DispatchResult;
+pub trait LlmInvoker: Send + Sync {
+    async fn invoke(&self, ctx: &IncomingChatContext) -> DispatchResult;
 
-    async fn dispatch_stream(
+    async fn invoke_stream(
         &self,
         ctx: &IncomingChatContext,
         stream_tx: Option<mpsc::Sender<String>>,
     ) -> DispatchResult {
         drop(stream_tx);
-        self.dispatch(ctx).await
+        self.invoke(ctx).await
     }
 }
 
-/// Mock dispatcher for tests and Phase 1 bin echo mode.
-pub struct MockDispatcher {
+/// Mock invoker for pipeline tests.
+pub struct MockLlmInvoker {
     response: String,
 }
 
-impl MockDispatcher {
+impl MockLlmInvoker {
     pub fn new(response: impl Into<String>) -> Self {
         Self {
             response: response.into(),
@@ -36,8 +36,8 @@ impl MockDispatcher {
 }
 
 #[async_trait]
-impl ResponseDispatcher for MockDispatcher {
-    async fn dispatch(&self, ctx: &IncomingChatContext) -> DispatchResult {
+impl LlmInvoker for MockLlmInvoker {
+    async fn invoke(&self, ctx: &IncomingChatContext) -> DispatchResult {
         let text = if self.response.is_empty() {
             format!("echo: {}", ctx.message_text)
         } else {
@@ -67,6 +67,8 @@ mod tests {
             message_text: "test".into(),
             reply_to_message_id: None,
             reply_to_user_id: None,
+            reply_to_sender_name: None,
+            reply_to_message_text: None,
             operator_is_anonymous_admin: false,
             has_voice: false,
             is_reply_to_bot: false,
@@ -80,8 +82,8 @@ mod tests {
 
     #[tokio::test]
     async fn mock_dispatcher_returns_response() {
-        let d = MockDispatcher::new("mock reply");
-        let result = d.dispatch(&sample_ctx()).await;
+        let d = MockLlmInvoker::new("mock reply");
+        let result = d.invoke(&sample_ctx()).await;
         assert_eq!(result.response_text, "mock reply");
     }
 }

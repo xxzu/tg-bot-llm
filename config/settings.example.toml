@@ -1,8 +1,5 @@
-# RmioBot 配置示例 — 复制为 config/settings.toml 并填写敏感项
+# RmioBot 配置示例 — 复制为 config/settings.toml；敏感项通过环境变量注入
 
-secrets_env_file = ""         # 可选：私密 .env 路径；配合 api_key = "env:变量名"
-token = ""                    # 灰度测试 Bot Token
-production_token = ""         # 正式 Token；灰度验收前保持为空
 owners = []                   # Owner user id 列表
 lang = "zh-CN"
 
@@ -10,11 +7,12 @@ lang = "zh-CN"
 database_url = "sqlite://data/rmiobot.db?mode=rwc"
 bayes_database_url = "sqlite://data/bayes_spam.db?mode=rwc"
 
+[telegram]
+token = ""                    # 生产建议：env:TELEGRAM_BOT_TOKEN
+
 [runtime]
 mode = "development"            # development | gray | production
 lock_file = "data/rmiobot.lock" # 防止同一 Token 被本机重复启动
-use_production_token = false    # 灰度验收完成前禁止改为 true
-gray_validation_receipt = ""   # 灰度验收完成后填写 GRAY_VALIDATED
 
 # Agent / LLM（主对话走外部 API；本地 candle 见 ml 段）
 [agent]
@@ -41,7 +39,7 @@ system_prompt = """
 """
 default_model = "gpt-4o-mini"
 tool_model = ""                 # 留空：由用户当前选择的模型自行判断和调用工具
-fallback_models = []            # 普通对话可重试错误的有序回退；不会重放工具循环
+fallback_models = []            # 统一模型回退列表；已输出内容或已执行工具后禁止重放
 vision_model = "gpt-4o-mini"
 transcription_model = "whisper-1"
 media_max_bytes = 10485760
@@ -60,7 +58,7 @@ id = "gpt-4o-mini"
 provider = "openai"            # 逻辑 Provider；留空时使用 agent.backend.name
 upstream_id = "gpt-4o-mini"    # 上游实际模型 ID；留空时使用 id
 label = "GPT-4o mini"
-capabilities = ["chat", "stream", "vision"]
+vision = true
 
 # 旧版单 Provider 配置仍然有效，并作为未指定 provider 的默认 Provider。
 [agent.backend]
@@ -93,7 +91,7 @@ priority = 0
 # provider = "nvidia"
 # upstream_id = "stepfun-ai/step-3.7-flash"
 # label = "NVIDIA Step 3.7 Flash"
-# capabilities = ["chat", "stream", "vision", "tools"]
+# vision = true                    # 仅视觉模型需要声明；普通模型省略
 
 [agent.provider_routing]
 enabled = true

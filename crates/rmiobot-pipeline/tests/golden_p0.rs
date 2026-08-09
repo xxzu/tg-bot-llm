@@ -15,6 +15,8 @@ fn ctx(text: &str) -> IncomingChatContext {
         message_text: text.into(),
         reply_to_message_id: None,
         reply_to_user_id: None,
+        reply_to_sender_name: None,
+        reply_to_message_text: None,
         operator_is_anonymous_admin: false,
         has_voice: false,
         is_reply_to_bot: false,

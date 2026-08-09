@@ -10,7 +10,7 @@ LOG_FILE="$LOG_DIR/rmiobot.log"
 HEALTH_URL="${RMIOBOT_HEALTH_URL:-http://127.0.0.1:8080/health}"
 PYTHON_ROOT="$(cd "$ROOT_DIR/../gemini_tg_bot" 2>/dev/null && pwd || true)"
 SYSTEMD_UNIT="rmiobot.service"
-PRIVATE_ENV_FILE="${RMIOBOT_PRIVATE_ENV_FILE:-/etc/rmiobot/telegram-mtproto.env}"
+PRIVATE_ENV_FILE="${RMIOBOT_PRIVATE_ENV_FILE:-$ROOT_DIR/config/secrets.env}"
 
 cd "$ROOT_DIR"
 mkdir -p "$LOG_DIR" "$(dirname "$PID_FILE")"
@@ -64,13 +64,29 @@ check_config() {
     "$BIN" --check-config
 }
 
+require_release_binary() {
+    if [ ! -x "$BIN" ]; then
+        echo "❌ 未找到 release 二进制，请先执行：./manage.sh up" >&2
+        return 1
+    fi
+}
+
 wait_healthy() {
-    local attempt
+    local attempt health_start_epoch health_now_epoch health_elapsed_sec
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "❌ 未安装 curl，无法执行健康检查：$HEALTH_URL" >&2
+        return 1
+    fi
+
+    # 启动初始化期间的连接失败/503 属于预期状态：静默重试，仅在最终失败时展示诊断。
+    health_start_epoch="$(date +%s)"
+    echo "⏳ 等待 Rust Bot 就绪……"
     for attempt in $(seq 1 30); do
-        if command -v curl >/dev/null 2>&1 \
-            && curl --silent --show-error --fail --max-time 2 "$HEALTH_URL" >/dev/null
+        if curl --silent --fail --max-time 2 "$HEALTH_URL" >/dev/null 2>&1
         then
-            echo "✅ Rust Bot 健康检查通过：$HEALTH_URL"
+            health_now_epoch="$(date +%s)"
+            health_elapsed_sec=$((health_now_epoch - health_start_epoch))
+            echo "✅ Rust Bot 健康检查通过（${health_elapsed_sec} 秒）：$HEALTH_URL"
             return 0
         fi
         if ! is_running; then
@@ -80,15 +96,15 @@ wait_healthy() {
         sleep 1
     done
     echo "⚠️ Rust Bot 仍在运行，但 30 秒内健康检查未通过；未执行回滚。" >&2
+    echo "   最后一次健康响应：" >&2
+    curl --silent --show-error --max-time 2 "$HEALTH_URL" >&2 || true
+    echo >&2
     echo "   查看日志：./manage.sh logs" >&2
     return 1
 }
 
 start_bot() {
-    if [ ! -x "$BIN" ]; then
-        echo "❌ 未找到 release 二进制，请先执行：./manage.sh up" >&2
-        exit 1
-    fi
+    require_release_binary
     if is_running; then
         echo "ℹ️ Rust Bot 已运行，PID=$(read_pid)"
         return 0
@@ -189,6 +205,9 @@ case "$command" in
         stop_bot
         ;;
     restart)
+        # 先完成不会改变运行状态的预检，避免停服后才发现二进制或配置不可用。
+        require_release_binary
+        check_config
         stop_bot
         start_bot
         ;;

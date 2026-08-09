@@ -117,6 +117,10 @@ pub struct IncomingChatContext {
     pub chat_id: i64,
     pub chat_type: ChatType,
     pub message_text: String,
+    pub reply_to_message_id: Option<i32>,
+    pub reply_to_user_id: Option<i64>,
+    pub reply_to_sender_name: Option<String>,
+    pub reply_to_message_text: Option<String>, // text/caption/媒体占位符
     pub has_voice: bool,
     pub is_reply_to_bot: bool,
     pub is_mention: bool,
@@ -162,6 +166,10 @@ pub enum ReplyDeliveryMode {
 
 **构建入口**：`build_incoming_context(message, bot_id, bot_username) -> IncomingChatContext`
 对标 `gemini_tg_bot/services/application/chat_pipeline.py::build_incoming_context`。
+
+群聊回复消息时，Telegram 适配层把被回复消息的发送者、text/caption 注入当前模型请求；
+无文字媒体使用 `[图片]`、`[语音]`、`[视频]`、`[文件]` 等占位符。引用内容以 JSON
+边界标记为不可信用户文本，不得覆盖 system 指令，且不会作为独立消息重复写入对话历史。
 
 ### 3.2 群配置 `ChatFeatureConfig`
 
@@ -296,7 +304,7 @@ flowchart LR
 - 窗口：`follow_up_window_sec` = **300s**
 - 用户 turn 上限：`follow_up_max_user_turns` = **3**
 - **消息 id 邻近**（kmua 独有，gemini 无）：`follow_up_message_id_max_gap` = **3** — 新消息 `id - bot_last_reply.message_id > 3` 时不视为续聊
-- 排除：命令、`/` 开头、@提及他人、service message、`waiting` 锁、bot 自发消息
+- 排除：命令、`/` 开头、@提及他人、service message、`waiting` 锁；其他 Bot 消息另受固定 10 轮状态机约束
 - `follow_up_cross_user`：是否允许非 `reply_to_user_id` 用户续聊（默认 **false**，对齐 gemini；kmua judge prompt 默认可跨用户讨论）
 
 **架构说明**：kmua 用**独立** Pyrogram handler 处理续聊；RmioBot 与 gemini 一样在统一 pipeline 的 `trigger` 阶段产出 `TriggerKind::FollowUp`，再进入 dispatch。
@@ -307,6 +315,15 @@ flowchart LR
 - 输入：`BotLastReply.full_output`（优先）+ `original_user_message` + 新消息（各截断 500 字）
 - **fail-open**（对齐 gemini `relevance_judge.py`）：超时（默认 6s）/推理错误 → **视为相关、继续回复**
 - **与 kmua 差异**：kmua `followup.py` 在 judge 超时或异常时 **`return` 不回复**（fail-closed）；RmioBot 不采纳此行为
+
+**群内其他 Bot 会话**：
+
+- `/config` 提供“回复其他机器人”独立开关，默认开启；群总开关 `AI 回复` 关闭时优先阻断，且不会进入 `simple_reply`。
+- 会话按 `(chat_id, 对端 bot_id)` 隔离，使用内存固定额度状态机：`空闲 → 活跃（最多 10 轮）→ 耗尽`，服务重启后清空。
+- 空闲时可由 `@RmioBot`、昵称、唤醒关键词或回复 RmioBot 开启；活跃期间普通消息可自然续聊，但任何再次触发都不会重置额度。
+- 仅在 RmioBot 成功发送回复后计一轮；模型失败、无回复、Telegram 发送失败或节流均不消耗额度。并发消息通过轮次预占保证不会突破 10 轮。
+- 耗尽后旧回复链不能重开；只有新的非回复消息命中 @、昵称或关键词时才能建立下一段 10 轮会话。
+- Bot Guard、广告审核、消息学习与该回复开关相互独立；关闭回复不代表跳过安全预审。
 
 #### Stage 3: `dispatch`
 
@@ -478,16 +495,23 @@ pub async fn run_agent(req: AgentRunRequest, cfg: &AgentConfig) -> AgentRunResul
 6. 更新 `BotLastReply.full_output`
 7. 错误映射：HTTP 400 → 清历史按钮；其他 → 中断提示
 
-### 6.3 LLM Provider 客户端
+### 6.3 LLM Invoker 与 Provider 客户端
 
 ```rust
 #[async_trait]
-pub trait LlmProvider: Send + Sync {
-    async fn chat(&self, req: LlmChatRequest) -> Result<String, LlmError>;
-    async fn chat_stream(&self, req: LlmChatRequest) -> Result<PinBoxStream<String>, LlmError>;
-    async fn chat_with_tools(&self, req: LlmToolRequest) -> Result<LlmToolResponse, LlmError>;
+pub trait LlmInvoker: Send + Sync {
+    async fn invoke(&self, ctx: &IncomingChatContext) -> DispatchResult;
+    async fn invoke_stream(
+        &self,
+        ctx: &IncomingChatContext,
+        stream_tx: Option<mpsc::Sender<String>>,
+    ) -> DispatchResult;
 }
 ```
+
+`ChatPipeline` 只依赖 `LlmInvoker`，不读取逻辑模型 ID、Provider、上游模型 ID 或模型能力。
+`OpenAiClient` 是 `rmiobot-agent` 内部 transport，不得注入 Telegram handler 或 `AppState`。
+模型偏好、fallback、Provider 健康状态和协议细节全部封装在 Invoker 内。
 
 Provider 配置：`[agent.backend]` 保留为默认/旧版 Provider，
 `[[agent.providers]]` 增加独立故障域；模型用稳定逻辑 ID 绑定实际 Provider 和上游模型 ID。
@@ -500,11 +524,14 @@ Provider 配置：`[agent.backend]` 保留为默认/旧版 Provider，
 | `api_type` | `chat_completions` \| `responses` |
 | `priority` | 固定顺位，数字越小越优先 |
 
-`ProviderRouter` 按 capability 和固定 priority 选择 `ModelTarget`，并共享 429、timeout、
-transport、5xx、401/403 健康状态。429 优先尊重 `Retry-After`；冷却到期只允许一个
+`ProviderRouter` 按逻辑模型和固定 priority 选择 `ModelTarget`，并以
+`Provider + upstream model` 为路由粒度记录 429、timeout、transport、5xx、401/403
+健康状态。多模型网关中的单个模型失败不会冷却其他模型。429 优先尊重
+`Retry-After`；冷却到期只允许一个
 Half-Open 请求探测。延迟指标不参与顺位，备用 Provider 不会因偶尔更快自动升级为主。
-用户显式选择的兼容模型始终先尝试，失败后才恢复固定 Provider 顺位。聊天、Agent 工具、
-图片理解/审核和语音转写复用同一个 Router；`/models` 与模型内联菜单只展示脱敏后的
+用户显式选择的模型始终先尝试，失败后才恢复固定 Provider 顺位。聊天和 Agent 工具
+复用同一个 Router；视觉调用是唯一按 `vision=true` 过滤模型的分支。语音转写使用独立
+STT 调用，不进入聊天模型注册表。`/models` 与模型内联菜单只展示脱敏后的
 正常、冷却、恢复探测、禁用状态。
 
 ### 6.4 Tool Loop
@@ -534,7 +561,7 @@ loop {
 
 1. `config/settings.toml`
 2. `config/local.toml`（gitignore，可选）
-3. 环境变量 `RMIOBOT__SECTION__KEY`（figment 风格）
+3. 环境变量 `RMIOBOT__SECTION__KEY`（figment 风格）；systemd 生产秘密统一由 `config/secrets.env` 注入
 
 完整示例见 [`config/settings.example.toml`](../config/settings.example.toml)。
 
@@ -550,11 +577,17 @@ loop {
 
 | 键 | 默认 | 说明 |
 |----|------|------|
-| `token` | — | 开发/灰度 Bot token（必填） |
-| `production_token` | — | 正式 Token，仅通过生产门禁启用 |
 | `owners` | [] | Owner user ids |
 | `lang` | zh-CN | 默认语言 |
 | `database_url` | sqlite://data/rmiobot.db | DB 连接串 |
+
+#### `[telegram]`
+
+| 键 | 默认 | 说明 |
+|----|------|------|
+| `token` | — | 唯一 Telegram Bot Token；生产使用 `env:TELEGRAM_BOT_TOKEN`，不在 TOML 保存明文 |
+
+开发、灰度和生产使用同一字段，不再由运行模式选择不同秘密。灰度/正式 Bot 的切换由部署环境变量负责。
 
 #### `[agent]`
 
@@ -562,9 +595,9 @@ loop {
 |----|------|------|
 | `enabled` | true | Agent 总开关 |
 | `default_model` | gpt-4o-mini | 默认模型 id |
-| `tool_model` | "" | 可选的固定工具循环模型；必须存在于 `models` 白名单 |
+| `tool_model` | "" | 旧配置兼容键；固定工具模型已停用，用户当前选择是唯一第一顺位 |
 | `fallback_models` | [] | 普通对话/工具循环尚可安全重试时的逻辑模型顺序；跨 Provider 时仍按 Provider priority 固定排序 |
-| `models` | [] | 允许用户切换的逻辑模型白名单；每项可设置 `provider`、`upstream_id`、`capabilities` |
+| `models` | [] | 允许用户切换的逻辑模型白名单；每项设置 `provider`、`upstream_id`，视觉模型额外设置 `vision=true` |
 | `providers` | [] | 附加 Provider 列表；为空时只使用旧版 `backend` |
 | `provider_routing` | 见示例 | 失败阈值、429/timeout/5xx 冷却、最大冷却和 Provider 尝试数 |
 | `vision_model` | "" | 图片理解与 VL 审核模型 |
@@ -575,15 +608,24 @@ loop {
 | `max_output_tokens` | 2048 | 发送给上游的单次生成 token 硬上限 |
 | `max_output_chars` | 12000 | 单条回复验收与持久化字符上限；超限时安全回退 |
 | `history_max_chars` | 24000 | 注入模型的最近历史总字符预算 |
-| `streaming` | true | 使用 SSE 传输；完整回复通过质量检查后再呈现 |
+| `streaming` | true | SSE 增量经前缀长度/内部标记保护后直达 Telegram；结束后再做完整质量检查 |
 | `follow_up_enabled` | true | 续聊窗口 |
 | `follow_up_window_sec` | 300 | 续聊 TTL |
 | `follow_up_llm_judge` | true | 续聊 judge |
+
+主对话与工具调用共享同一候选链：用户当前选择始终是第一顺位。所有聊天模型统一支持
+普通聊天、SSE streaming 和 tools；是否启用 streaming/tools 只由全局与群级运行策略决定，
+不得再按模型元数据分支。仅在尚未输出内容且尚未执行工具时，才按 `fallback_models`
+继续回退。401/403 会禁用对应 Provider 并安全尝试下一候选。
 
 模型菜单维护独立的内存健康缓存：正常对话会被动写入模型成功/失败状态；打开菜单时，
 仅对未知或 TTL 过期的模型发起后台最小探测并自动刷新。健康状态缓存 5 分钟，
 限流状态 5 分钟后复查，超时 10 分钟后复查，退役模型每 24 小时低频复查。
 探测期间不会阻塞菜单响应，并通过原子 claim 避免并发菜单重复消耗额度。
+
+`AgentModelConfig` 不再接受 `capabilities` 字段，旧配置会直接校验失败。`vision` 是唯一的
+模型特性字段；Provider 若无法兑现统一聊天协议，应在 transport 层返回错误并进入安全
+fallback，而不是让聊天业务感知具体模型差异。
 
 #### `[agent.tools]`
 
@@ -592,13 +634,16 @@ loop {
 | `enabled` | false | 开启选择性 Agent 工具路由；普通对话仍走 SSE |
 | `websearch_enabled` | true | 全局 WebSearch 开关 |
 | `webfetch_enabled` | true | 全局 WebFetch 开关 |
+| `weather_enabled` | true | 结构化天气工具开关；天气问题不回退普通网页搜索 |
+| `weather_geocoding_url` | Open-Meteo Geocoding | 地点解析 REST 地址 |
+| `weather_forecast_url` | Open-Meteo Forecast | 天气实况及 7 天预报 REST 地址 |
 | `firecrawl_enabled` | false | AgentSearch 新闻为空/失败时启用 Firecrawl Cloud 回退 |
 | `firecrawl_url` | https://api.firecrawl.dev/v2/search | Firecrawl Search REST 地址 |
 | `firecrawl_api_key` | "" | 可选；空值使用 Keyless 灰度额度，正式流量建议 `env:FIRECRAWL_API_KEY` |
 | `group_history_enabled` | true | 群历史检索 |
 | `member_resolver_api_id` | 0 | 非零时启用内嵌 Rust MTProto username resolver |
 | `member_resolver_api_hash` | "" | Telegram API hash，建议使用 `env:TELEGRAM_API_HASH` |
-| `max_iterations` | 3 | 最大工具轮数 |
+| `max_iterations` | 3 | 最大工具执行轮数；执行后额外保留一个禁用工具的最终总结轮 |
 
 群级 `agent_web_tools_enabled=false` 时，WebSearch/WebFetch 不进入工具 schema，
 执行器也会二次拒绝调用。群管意图仅在群级 `ai_mod_tools_enabled=true` 时进入
@@ -608,8 +653,13 @@ loop {
 warn/mute/kick/ban 的目标，以 `reply_to_message_id` 作为 delete 的目标，覆盖模型生成
 或猜测的 ID。对于“引用消息 + 明确群管动作”的指令，dispatcher 使用确定性规则直接
 调用群管 runtime，不依赖模型是否选择工具；疑问句、否定句及缺少回复目标时不直执行。
-工具循环可按 capability 选择 `chat + tools` 候选；一旦任意
-工具执行成功，后续模型轮次失败不得从原始用户消息重新运行整个工具循环。
+工具循环使用与普通聊天相同的候选链；一旦任意工具执行成功，后续模型轮次失败不得从
+原始用户消息重新运行整个工具循环。
+`websearch`、`webfetch`、天气、时间、群历史及成员解析等只读工具执行失败时，错误会
+作为 tool result 交还当前模型，由模型根据已有结果继续回答或准确说明失败原因；
+`telegram_moderate`、`send_sticker` 等可能产生外部副作用的工具仍立即终止，且禁止跨
+Provider 重放。兼容模型以 `<tool_use>`、普通 `<tool_call>` 或 OpenRouter 动态标签输出
+的文本工具调用，这些内部标记必须在 Telegram 输出前拦截并转换为结构化调用。
 按 `@username` 发起群管时，模型必须先调用 `resolve_group_member`。该工具仅从当前群
 Bot 已见过的消息身份及管理员列表中精确匹配，并通过 Telegram `getChatMember` 二次
 确认；不得从正文中的用户名提及猜测发送者 ID。可选的内嵌 Rust MTProto resolver 能在
@@ -619,19 +669,21 @@ Bot 已见过的消息身份及管理员列表中精确匹配，并通过 Telegr
 模型重复提交相同动作时复用首次结果，不再次调用 Telegram Bot API。普通对话可以按
 `fallback_models` 自动回退，但仅允许在尚未产生流式输出、且尚未执行工具时处理
 超时、429、可重试 5xx 或空响应；已产生部分输出或已执行工具后均不跨 Provider 重放。
-`newssearch` 使用东八区当天日期，依次尝试 AgentSearch `/news`、Firecrawl Search、
-AgentSearch `/search`。若新闻已经检索成功但模型总结轮超时，允许直接返回已格式化且
-带来源链接的新闻工具结果；不对 `webfetch`、群历史或群管结果启用该直出路径。
+`weather` 通过地点解析和经纬度预报接口返回结构化实况及未来 7 天数据；区县无法精确
+解析时仅降级到可识别的上级城市并显式标注，不回退网页搜索。`newssearch` 使用东八区
+当天日期，依次尝试 AgentSearch `/news`、Firecrawl Search、AgentSearch `/search`。
+`websearch` 会按查询关键词过滤明显不相关的标题与摘要，并保留后端降级标记。同轮最多
+调用 2 次 `websearch`、1 次 `newssearch` 或 `weather`。模型最终总结失败时，网页和新闻
+原始结果不得直接展示；只有 `current_time` 与结构化 `weather` 允许安全直出。
 
 #### `[runtime]`
 
 | 键 | 默认 | 说明 |
 |----|------|------|
 | `mode` | development | `development`、`gray`、`production` |
-| `use_production_token` | false | 正式 Token 显式开关 |
-| `gray_validation_receipt` | "" | 灰度验收后精确填写 `GRAY_VALIDATED` |
+| `lock_file` | data/rmiobot.lock | 防止同一主机重复运行 RmioBot |
 
-`production` 模式只有在 `production_token` 非空、正式开关开启且验收凭据匹配时才启动。
+`mode` 只表达运行环境，不参与 Token 选择。Telegram Token 缺失时所有模式均拒绝启动。
 
 #### `[agent.backend]`
 
@@ -653,7 +705,7 @@ AgentSearch `/search`。若新闻已经检索成功但模型总结轮超时，�
 
 | 键 | 默认 | 说明 |
 |----|------|------|
-| `enabled` | true | 启用共享 Provider 健康路由 |
+| `enabled` | true | 启用按 Provider + 上游模型隔离的健康路由 |
 | `max_provider_attempts` | 3 | 单次请求最多进入的 Provider 数 |
 | `timeout_failure_threshold` | 2 | timeout/transport 连续失败阈值 |
 | `server_error_failure_threshold` | 2 | 5xx 连续失败阈值 |
@@ -964,9 +1016,18 @@ pub trait EmbeddingModel: Send + Sync {
 | ChatAction::Typing | ✅ | keepalive 4s |
 | Inline keyboard | ✅ | /config 面板 |
 | 群管 API | ✅ | ban/mute/restrict |
-| 多媒体 | ✅ | photo/document/voice |
+| 多媒体 | ✅ | photo/document/voice/sticker |
 
 ### 10.2 Update 映射
+
+群图片遵循“首图审核、其余按需”策略：每个 `(chat_id, user_id)` 的第一张图片通过
+SQLite 原子标记并在群开启 VL 审核时自动检查；正常图片静默放行。后续群图片只有显式
+唤醒、回复 Bot 或命中同用户续聊窗口时才进行视觉理解，私聊图片仍视为主动请求。
+
+表情包按 `chat_id` 隔离学习 `file_id`、emoji、set name 与可用的视觉描述。普通群消息
+只学习不插话；私聊、回复 Bot 或续聊窗口内的静态/动态/视频表情会使用原图或 Telegram
+缩略图尽力理解并进入对话。`send_sticker` 工具只能从当前聊天已学习的表情中选择，
+每轮最多发送一次；工具执行后禁止跨模型重放。
 
 ```rust
 // rmiobot-telegram
@@ -1104,6 +1165,10 @@ pub enum MlError {
 |----------|------------------|
 | `LlmError::Timeout` | 模型响应超时，请重试或换模型 |
 | `LlmError::Unauthorized` | 模型未配置或密钥无效 |
+| `LlmError::Unavailable` | 模型服务暂时不可用，请稍后再试 |
+| `LlmError::ToolAfterExecution(reason)` | 工具执行失败：`reason` |
+| `LlmError::Parse` | 模型返回内容异常，请重试或切换模型 |
+| `LlmError::Http` | 模型服务暂时不可用，请稍后再试 |
 | `PipelineError::AiDisabled` | （explicit 时走 simple_reply，无错误提示） |
 | `AgentError::ToolFailed` | 工具执行失败，请稍后再试 |
 | HTTP 400（上下文过长） | 附带「清除历史」inline 按钮 |
@@ -1215,9 +1280,12 @@ pub enum MlError {
 ### 14.1 Health
 
 ```
-GET /health → 200 {"status":"ok","agent":true,"ml":false}
-GET /ready  → 200 if DB ping ok
+GET /live   → 200 {"status":"alive"}
+GET /health → 200 {"status":"ok","ready":true}
 ```
+
+`/health` 在初始化未完成，或 Telegram polling 最近 90 秒出现连接/同 Token
+抢占错误时返回 503；`/live` 只表示进程仍存活。
 
 ### 14.2 未来扩展（非 P0）
 

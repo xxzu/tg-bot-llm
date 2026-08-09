@@ -366,11 +366,7 @@ async fn handle_models(bot: &Bot, msg: &Message, state: &AppState) -> ResponseRe
 }
 
 pub(crate) async fn provider_health_text(state: &AppState) -> String {
-    let snapshots = state
-        .agent_client
-        .provider_router()
-        .health_snapshots()
-        .await;
+    let snapshots = state.llm.provider_health_snapshots().await;
     if snapshots.is_empty() {
         return "⚪ 未配置".to_string();
     }

@@ -297,6 +297,8 @@ pub async fn send_pipeline_reply(
         message_text: String::new(),
         reply_to_message_id: None,
         reply_to_user_id: None,
+        reply_to_sender_name: None,
+        reply_to_message_text: None,
         operator_is_anonymous_admin: false,
         has_voice: false,
         is_reply_to_bot: false,

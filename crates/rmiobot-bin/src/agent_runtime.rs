@@ -3,18 +3,54 @@ use grammers_client::peer::Peer;
 use grammers_client::Client as MtprotoClient;
 use grammers_mtsender::SenderPool;
 use grammers_session::storages::MemorySession;
-use rmiobot_agent::ModerationRuntime;
+use rmiobot_agent::{ModerationRuntime, StickerRuntime};
 use rmiobot_config::AgentToolsConfig;
 use rmiobot_storage::{
-    GroupSettingsRepo, MessageCacheStore, ModerationRecordsRepo, SpamWarningsRepo,
+    GroupSettingsRepo, MediaLearningStore, MessageCacheStore, ModerationRecordsRepo,
+    SpamWarningsRepo,
 };
 use serde::Deserialize;
 use teloxide::prelude::*;
-use teloxide::types::{ChatPermissions, MessageId, UserId};
+use teloxide::types::{ChatPermissions, FileId, InputFile, MessageId, UserId};
 use tracing::{info, warn};
 
 const MIN_MUTE_SECONDS: u64 = 30;
 const MAX_MUTE_SECONDS: u64 = 2_592_000;
+
+pub struct TelegramStickerRuntime {
+    bot: Bot,
+    media: MediaLearningStore,
+}
+
+impl TelegramStickerRuntime {
+    pub fn new(bot: Bot, media: MediaLearningStore) -> Self {
+        Self { bot, media }
+    }
+}
+
+#[async_trait]
+impl StickerRuntime for TelegramStickerRuntime {
+    async fn send(&self, chat_id: i64, query: &str) -> Result<String, String> {
+        let sticker = self
+            .media
+            .find_sticker(chat_id, query)
+            .await
+            .map_err(|error| format!("查找表情包失败: {error}"))?
+            .ok_or_else(|| "当前聊天还没学到匹配的表情包".to_string())?;
+        self.bot
+            .send_sticker(ChatId(chat_id), InputFile::file_id(FileId(sticker.file_id)))
+            .await
+            .map_err(|error| format!("发送表情包失败: {error}"))?;
+        Ok(format!(
+            "表情包已发送{}",
+            sticker
+                .emoji
+                .as_deref()
+                .map(|emoji| format!("（{emoji}）"))
+                .unwrap_or_default()
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

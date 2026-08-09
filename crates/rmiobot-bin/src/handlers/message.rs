@@ -1,8 +1,9 @@
 use crate::present::{send_live_stream, send_pipeline_reply, start_typing_keepalive};
 use crate::spam;
 use crate::state::AppState;
-use rmiobot_core::ChatType;
-use rmiobot_pipeline::{build_incoming_context, classify_for_pre_gate};
+use rmiobot_core::{ChatType, IncomingChatContext};
+use rmiobot_pipeline::{build_incoming_context, classify_for_pre_gate, BotConversationTurn};
+use rmiobot_storage::GroupSettings;
 use teloxide::prelude::*;
 use teloxide::sugar::request::RequestReplyExt;
 use teloxide::types::Me;
@@ -13,6 +14,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         return Ok(());
     };
     let user_id = user.id.0 as i64;
+    let from_bot = user.is_bot;
 
     let me: Me = bot.get_me().await?;
     let bot_id = me.id.0 as i64;
@@ -23,7 +25,8 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         .or_else(|| msg.caption())
         .unwrap_or("")
         .to_string();
-    if text.is_empty() && msg.voice().is_none() && msg.photo().is_none() {
+    if text.is_empty() && msg.voice().is_none() && msg.photo().is_none() && msg.sticker().is_none()
+    {
         return Ok(());
     }
 
@@ -53,17 +56,46 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
     } else {
         state.config.agent.enabled
     };
+    let reply_to_message_id = msg.reply_to_message().map(|reply| reply.id.0);
+    let reply_to_user_id = msg
+        .reply_to_message()
+        .and_then(|reply| reply.from.as_ref())
+        .map(|user| user.id.0 as i64);
+    let reply_to_sender_name = msg.reply_to_message().and_then(reply_sender_name);
+    let reply_to_message_text = msg.reply_to_message().map(reply_message_content);
+    let is_reply_to_bot = msg
+        .reply_to_message()
+        .and_then(|r| r.from.as_ref())
+        .map(|u| u.id.0 as i64 == bot_id)
+        .unwrap_or(false);
+    let is_mention = mentions_bot(text.as_str(), &bot_username);
+    let mut bot_turn: Option<BotConversationTurn> = None;
 
     if msg.photo().is_some() {
-        if !media_ai_enabled {
-            return Ok(());
-        }
-        if chat_type.is_group_like() && group_settings.vl_image_mod_enabled {
+        let is_first_group_photo = if chat_type.is_group_like() {
+            match state
+                .media_learning
+                .claim_first_group_photo(chat_id, user_id)
+                .await
+            {
+                Ok(first) => first,
+                Err(error) => {
+                    warn!(
+                        ?error,
+                        chat_id, user_id, "记录群成员首图失败，按 fail-open 跳过自动审核"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if is_first_group_photo && group_settings.vl_image_mod_enabled {
             match crate::media::moderate_group_photo(
                 &bot,
                 &msg,
-                &state.config.agent,
-                &state.agent_client,
+                state.config.agent.media_max_bytes,
+                &state.llm,
             )
             .await
             {
@@ -82,13 +114,46 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                 }
             }
         }
-        let selected = state.sessions.selected_model(chat_id).await.ok().flatten();
+        if !media_ai_enabled {
+            return Ok(());
+        }
+        let mut media_ctx = build_incoming_context(
+            user_id,
+            chat_id,
+            chat_type,
+            msg.id.0,
+            if text.trim().is_empty() {
+                "[图片]"
+            } else {
+                &text
+            },
+            reply_to_message_id,
+            reply_to_user_id,
+            reply_to_sender_name.clone(),
+            reply_to_message_text.clone(),
+            false,
+            false,
+            is_reply_to_bot,
+            is_mention,
+            &state.config.performance,
+        );
+        let media_bot_turn =
+            match admit_bot_conversation_turn(&state, &media_ctx, &group_settings, from_bot) {
+                Ok(turn) => turn,
+                Err(()) => return Ok(()),
+            };
+        apply_bot_follow_up_override(&mut media_ctx, media_bot_turn.as_ref());
+        if chat_type.is_group_like()
+            && state.pipeline.current_trigger_kind(&media_ctx) == rmiobot_core::TriggerKind::None
+        {
+            return Ok(());
+        }
         match crate::media::describe_photo(
             &bot,
             &msg,
-            &state.config.agent,
-            &state.agent_client,
-            selected.as_deref(),
+            state.config.agent.media_max_bytes,
+            &state.llm,
+            chat_id,
         )
         .await
         {
@@ -103,6 +168,9 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     &state.config.performance,
                 )
                 .await?;
+                if let Some(turn) = media_bot_turn {
+                    turn.complete();
+                }
                 let prompt = if text.trim().is_empty() {
                     "[图片]".to_string()
                 } else {
@@ -130,12 +198,94 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         return Ok(());
     }
 
+    let is_sticker = msg.sticker().is_some();
+    if let Some(sticker) = msg.sticker() {
+        if let Err(error) = state
+            .media_learning
+            .observe_sticker(
+                chat_id,
+                &sticker.file.unique_id.0,
+                &sticker.file.id.0,
+                sticker.emoji.as_deref(),
+                sticker.set_name.as_deref(),
+            )
+            .await
+        {
+            warn!(?error, chat_id, "学习表情包元数据失败");
+        }
+        if !media_ai_enabled {
+            return Ok(());
+        }
+        let emoji = sticker.emoji.as_deref().unwrap_or("未知");
+        let placeholder = format!("[表情包 emoji={emoji}]");
+        let mut media_ctx = build_incoming_context(
+            user_id,
+            chat_id,
+            chat_type,
+            msg.id.0,
+            &placeholder,
+            reply_to_message_id,
+            reply_to_user_id,
+            reply_to_sender_name.clone(),
+            reply_to_message_text.clone(),
+            false,
+            false,
+            is_reply_to_bot,
+            false,
+            &state.config.performance,
+        );
+        bot_turn = match admit_bot_conversation_turn(&state, &media_ctx, &group_settings, from_bot)
+        {
+            Ok(turn) => turn,
+            Err(()) => return Ok(()),
+        };
+        apply_bot_follow_up_override(&mut media_ctx, bot_turn.as_ref());
+        if chat_type.is_group_like()
+            && state.pipeline.current_trigger_kind(&media_ctx) == rmiobot_core::TriggerKind::None
+        {
+            return Ok(());
+        }
+        let understanding = match crate::media::describe_sticker(
+            &bot,
+            &msg,
+            state.config.agent.media_max_bytes,
+            &state.llm,
+            chat_id,
+        )
+        .await
+        {
+            Ok(description) => {
+                if let Err(error) = state
+                    .media_learning
+                    .describe_sticker(chat_id, &sticker.file.unique_id.0, &description)
+                    .await
+                {
+                    warn!(?error, chat_id, "保存表情包理解结果失败");
+                }
+                description
+            }
+            Err(error) => {
+                warn!(
+                    ?error,
+                    chat_id, "表情包视觉理解失败，使用 Telegram 元数据继续"
+                );
+                format!("表达 emoji {emoji} 对应的情绪")
+            }
+        };
+        text = format!("我发送了一个 Telegram 表情包（emoji：{emoji}）。视觉含义：{understanding}");
+    }
+
     if msg.voice().is_some() {
         if !media_ai_enabled {
             return Ok(());
         }
-        match crate::media::transcribe_voice(&bot, &msg, &state.config.agent, &state.agent_client)
-            .await
+        match crate::media::transcribe_voice(
+            &bot,
+            &msg,
+            state.config.agent.media_max_bytes,
+            &state.llm,
+        )
+        .await
         {
             Ok(transcript) => text = transcript,
             Err(error) => {
@@ -172,18 +322,13 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
 
     let global_bayes = state.config.bayes_spam.enabled;
     let bayes_enabled = global_bayes && group_settings.bayes_enabled;
-    let reply_to_message_id = msg.reply_to_message().map(|reply| reply.id.0);
-    let reply_to_user_id = msg
-        .reply_to_message()
-        .and_then(|reply| reply.from.as_ref())
-        .map(|user| user.id.0 as i64);
     let operator_is_anonymous_admin = chat_type.is_group_like()
         && msg
             .sender_chat
             .as_ref()
             .is_some_and(|sender_chat| sender_chat.id == msg.chat.id);
 
-    if chat_type.is_group_like() && bayes_enabled {
+    if chat_type.is_group_like() && bayes_enabled && !is_sticker {
         let ctx_probe = build_incoming_context(
             user_id,
             chat_id,
@@ -192,6 +337,8 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
             &text,
             reply_to_message_id,
             reply_to_user_id,
+            reply_to_sender_name.clone(),
+            reply_to_message_text.clone(),
             operator_is_anonymous_admin,
             msg.voice().is_some(),
             false,
@@ -212,14 +359,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         }
     }
 
-    let is_reply_to_bot = msg
-        .reply_to_message()
-        .and_then(|r| r.from.as_ref())
-        .map(|u| u.id.0 as i64 == bot_id)
-        .unwrap_or(false);
-    let is_mention = mentions_bot(text.as_str(), &bot_username);
-
-    let ctx = build_incoming_context(
+    let mut ctx = build_incoming_context(
         user_id,
         chat_id,
         chat_type,
@@ -227,12 +367,22 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         &text,
         reply_to_message_id,
         reply_to_user_id,
+        reply_to_sender_name,
+        reply_to_message_text,
         operator_is_anonymous_admin,
         msg.voice().is_some(),
         is_reply_to_bot,
         is_mention,
         &state.config.performance,
     );
+
+    if from_bot && chat_type.is_group_like() && bot_turn.is_none() {
+        bot_turn = match admit_bot_conversation_turn(&state, &ctx, &group_settings, true) {
+            Ok(turn) => turn,
+            Err(()) => return Ok(()),
+        };
+    }
+    apply_bot_follow_up_override(&mut ctx, bot_turn.as_ref());
 
     let mut ai_enabled = if chat_type.is_group_like() {
         group_settings.ai_reply && state.config.agent.enabled
@@ -245,11 +395,13 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         let interval_ms = (state.config.performance.throttle_spin_sec * 1000.0) as u64;
         if !state.throttle.allow(chat_id, interval_ms) {
             debug!(chat_id, "群级节流命中，本条跳过 AI");
+            if from_bot {
+                return Ok(());
+            }
             ai_enabled = false;
         }
     }
 
-    let from_bot = user.is_bot;
     let bot_guard_enabled = state.config.bot_guard.enabled && group_settings.bot_guard_enabled;
     let typing_task = if ai_enabled
         && state.pipeline.current_trigger_kind(&ctx) != rmiobot_core::TriggerKind::None
@@ -320,6 +472,9 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     &state.config.performance,
                 )
                 .await?;
+            }
+            if let Some(turn) = bot_turn.take() {
+                turn.complete();
             }
 
             // 记录本轮对话历史（user + assistant），供下次多轮注入。
@@ -462,6 +617,46 @@ async fn enforce_image_violation(
     Ok(true)
 }
 
+fn admit_bot_conversation_turn(
+    state: &AppState,
+    ctx: &IncomingChatContext,
+    settings: &GroupSettings,
+    from_bot: bool,
+) -> Result<Option<BotConversationTurn>, ()> {
+    if !from_bot || !ctx.chat_type.is_group_like() {
+        return Ok(None);
+    }
+    if !settings.ai_reply || !state.config.agent.enabled || !settings.reply_to_bots_enabled {
+        debug!(
+            chat_id = ctx.chat_id,
+            bot_id = ctx.user_id,
+            ai_reply = settings.ai_reply,
+            reply_to_bots = settings.reply_to_bots_enabled,
+            "群内 Bot 回复开关阻断消息"
+        );
+        return Err(());
+    }
+
+    state
+        .bot_conversations
+        .try_admit(ctx)
+        .map(Some)
+        .ok_or_else(|| {
+            debug!(
+                chat_id = ctx.chat_id,
+                bot_id = ctx.user_id,
+                reply_to_message_id = ctx.reply_to_message_id,
+                "群内 Bot 消息未开启新会话或 10 轮额度已耗尽"
+            );
+        })
+}
+
+fn apply_bot_follow_up_override(ctx: &mut IncomingChatContext, turn: Option<&BotConversationTurn>) {
+    if turn.is_some_and(BotConversationTurn::force_follow_up) {
+        ctx.is_follow_up = true;
+    }
+}
+
 fn map_chat_type(chat: &teloxide::types::Chat) -> ChatType {
     if chat.is_private() {
         ChatType::Private
@@ -474,6 +669,73 @@ fn map_chat_type(chat: &teloxide::types::Chat) -> ChatType {
     } else {
         ChatType::Private
     }
+}
+
+const MAX_REPLY_CONTEXT_CHARS: usize = 4_000;
+
+fn reply_sender_name(message: &Message) -> Option<String> {
+    if let Some(user) = message.from.as_ref() {
+        return Some(
+            user.username
+                .as_ref()
+                .map(|username| format!("@{username}"))
+                .unwrap_or_else(|| user.full_name()),
+        );
+    }
+
+    message
+        .sender_chat
+        .as_ref()
+        .and_then(|chat| chat.title())
+        .map(str::to_owned)
+}
+
+fn reply_message_content(message: &Message) -> String {
+    let content = message
+        .text()
+        .or_else(|| message.caption())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| media_placeholder(message));
+    truncate_reply_context(content, MAX_REPLY_CONTEXT_CHARS)
+}
+
+fn media_placeholder(message: &Message) -> &'static str {
+    if message.photo().is_some() {
+        "[图片]"
+    } else if message.voice().is_some() {
+        "[语音]"
+    } else if message.video().is_some() {
+        "[视频]"
+    } else if message.video_note().is_some() {
+        "[视频消息]"
+    } else if message.audio().is_some() {
+        "[音频]"
+    } else if message.document().is_some() {
+        "[文件]"
+    } else if message.sticker().is_some() {
+        "[贴纸]"
+    } else if message.animation().is_some() {
+        "[动图]"
+    } else if message.contact().is_some() {
+        "[联系人]"
+    } else if message.location().is_some() || message.venue().is_some() {
+        "[位置]"
+    } else if message.poll().is_some() {
+        "[投票]"
+    } else {
+        "[非文本消息]"
+    }
+}
+
+fn truncate_reply_context(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_owned();
+    }
+
+    let mut truncated = content.chars().take(max_chars).collect::<String>();
+    truncated.push_str("…（引用内容已截断）");
+    truncated
 }
 
 fn mentions_bot(text: &str, bot_username: &str) -> bool {

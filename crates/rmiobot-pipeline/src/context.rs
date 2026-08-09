@@ -12,6 +12,8 @@ pub fn build_incoming_context(
     raw_text: &str,
     reply_to_message_id: Option<i32>,
     reply_to_user_id: Option<i64>,
+    reply_to_sender_name: Option<String>,
+    reply_to_message_text: Option<String>,
     operator_is_anonymous_admin: bool,
     has_voice: bool,
     is_reply_to_bot: bool,
@@ -30,6 +32,8 @@ pub fn build_incoming_context(
         message_text,
         reply_to_message_id,
         reply_to_user_id,
+        reply_to_sender_name,
+        reply_to_message_text,
         operator_is_anonymous_admin,
         has_voice,
         is_reply_to_bot,
@@ -65,6 +69,8 @@ mod tests {
             "hi",
             None,
             None,
+            None,
+            None,
             false,
             false,
             false,
@@ -86,6 +92,8 @@ mod tests {
             "喵喵在吗",
             None,
             None,
+            None,
+            None,
             false,
             false,
             false,
@@ -94,5 +102,28 @@ mod tests {
         );
         assert!(ctx.has_nickname_wake);
         assert_eq!(ctx.trigger_kind, TriggerKind::Explicit);
+    }
+
+    #[test]
+    fn preserves_reply_context_for_dispatch() {
+        let ctx = build_incoming_context(
+            1,
+            100,
+            ChatType::Supergroup,
+            2,
+            "这句话什么意思？",
+            Some(1),
+            Some(9),
+            Some("Alice".into()),
+            Some("被引用的正文".into()),
+            false,
+            false,
+            false,
+            true,
+            &perf(),
+        );
+
+        assert_eq!(ctx.reply_to_sender_name.as_deref(), Some("Alice"));
+        assert_eq!(ctx.reply_to_message_text.as_deref(), Some("被引用的正文"));
     }
 }

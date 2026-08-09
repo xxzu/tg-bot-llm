@@ -34,6 +34,8 @@ pub enum LlmError {
     Unauthorized,
     #[error("模型未配置: {0}")]
     NotConfigured(String),
+    #[error("模型服务不可用: {0}")]
+    Unavailable(String),
     #[error("解析响应失败: {0}")]
     Parse(String),
     #[error("工具可能已经执行，禁止从头重试: {0}")]
@@ -55,7 +57,6 @@ pub enum RoutedLlmError {
 
 #[derive(Debug, Clone, Default)]
 pub struct LlmChatRequest {
-    pub model_id: String,
     pub system_prompt: String,
     /// 注入的多轮历史（user/assistant 交替），可为空。
     pub history: Vec<HistoryTurn>,
@@ -129,17 +130,6 @@ impl OpenAiClient {
         }
     }
 
-    pub fn with_http(agent: AgentConfig, http: reqwest::Client) -> Self {
-        let router = ProviderRouter::new(&agent);
-        let model_health = ModelHealthRegistry::new(&agent);
-        Self {
-            http,
-            agent,
-            router,
-            model_health,
-        }
-    }
-
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
     }
@@ -153,13 +143,12 @@ impl OpenAiClient {
     }
 
     pub async fn probe_model(&self, logical_id: &str) -> ModelHealthStatus {
-        let Some(target) = self.router.resolve_model(logical_id, &["chat"]) else {
-            let error = LlmError::NotConfigured("模型不支持 chat".into());
+        let Some(target) = self.router.resolve_model(logical_id) else {
+            let error = LlmError::NotConfigured("模型不存在".into());
             self.model_health.record_llm_error(logical_id, &error).await;
             return self.model_health.snapshot(logical_id).await;
         };
         let request = LlmChatRequest {
-            model_id: target.upstream_id.clone(),
             system_prompt: "你是健康检查助手。".into(),
             history: Vec::new(),
             user_message: "只回复 OK".into(),
@@ -196,56 +185,6 @@ impl OpenAiClient {
             )));
         }
         Ok((name, prov))
-    }
-
-    pub async fn chat(&self, req: LlmChatRequest) -> Result<String, LlmError> {
-        let (_name, prov) = self.resolve_provider()?;
-        let url = format!("{}/chat/completions", prov.url.trim_end_matches('/'));
-        let body = serde_json::json!({
-            "model": req.model_id,
-            "messages": req.build_messages(),
-            "stream": false,
-            "max_tokens": self.agent.max_output_tokens.max(1),
-        });
-
-        let fut = apply_provider_auth(self.http.post(&url), &prov.api_key)
-            .json(&body)
-            .send();
-
-        let response = tokio::time::timeout(Duration::from_secs(req.timeout_sec.max(1)), fut)
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::Timeout
-                } else {
-                    LlmError::Parse(e.to_string())
-                }
-            })?;
-
-        let status = response.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(LlmError::Unauthorized);
-        }
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(LlmError::Http {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let parsed: ChatCompletionResponse = response
-            .json()
-            .await
-            .map_err(|e| LlmError::Parse(e.to_string()))?;
-
-        parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| LlmError::Parse("空响应".into()))
     }
 
     /// Send a non-streaming OpenAI-compatible request to a concrete routed target.
@@ -375,45 +314,6 @@ impl OpenAiClient {
                 Err(LlmError::Parse("空响应".into()).into())
             }
         }
-    }
-
-    pub async fn vision(
-        &self,
-        model_id: &str,
-        prompt: &str,
-        image: &[u8],
-        mime_type: &str,
-        timeout_sec: u64,
-    ) -> Result<String, LlmError> {
-        let (_name, prov) = self.resolve_provider()?;
-        let url = format!("{}/chat/completions", prov.url.trim_end_matches('/'));
-        let encoded = base64::engine::general_purpose::STANDARD.encode(image);
-        let body = serde_json::json!({
-            "model": model_id,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": prompt },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{mime_type};base64,{encoded}")
-                        }
-                    }
-                ]
-            }],
-            "stream": false
-        });
-        let response = tokio::time::timeout(
-            Duration::from_secs(timeout_sec.max(1)),
-            apply_provider_auth(self.http.post(url), &prov.api_key)
-                .json(&body)
-                .send(),
-        )
-        .await
-        .map_err(|_| LlmError::Timeout)?
-        .map_err(|error| LlmError::Parse(error.to_string()))?;
-        parse_chat_response(response).await
     }
 
     /// Send a vision request to a concrete routed model and update shared provider health.
@@ -616,145 +516,17 @@ impl OpenAiClient {
         }
     }
 
-    /// Send a transcription request to a concrete routed model and update provider health.
-    pub async fn transcribe_target(
-        &self,
-        target: &ModelTarget,
-        audio: Vec<u8>,
-        filename: &str,
-        timeout_sec: u64,
-    ) -> Result<String, RoutedLlmError> {
-        let lease = self.router.acquire(target).await?;
-        let provider = target.provider();
-        if provider.url.trim().is_empty() || provider.api_key.trim().is_empty() {
-            let error = LlmError::NotConfigured(format!(
-                "provider `{}` 缺少 url 或 api_key",
-                target.provider_name
-            ));
-            let _ = self
-                .router
-                .record_failure(lease, ProviderFailure::ModelOrRequest)
-                .await;
-            return Err(error.into());
-        }
-
-        let part = match reqwest::multipart::Part::bytes(audio)
-            .file_name(filename.to_string())
-            .mime_str("audio/ogg")
-        {
-            Ok(part) => part,
-            Err(error) => {
-                let _ = self
-                    .router
-                    .record_failure(lease, ProviderFailure::ModelOrRequest)
-                    .await;
-                return Err(LlmError::Parse(error.to_string()).into());
-            }
-        };
-        let form = reqwest::multipart::Form::new()
-            .text("model", target.upstream_id.clone())
-            .part("file", part);
-        let url = format!(
-            "{}/audio/transcriptions",
-            provider.url.trim_end_matches('/')
-        );
-        let request = apply_provider_auth(self.http.post(url), &provider.api_key)
-            .multipart(form)
-            .send();
-        let response =
-            match tokio::time::timeout(Duration::from_secs(timeout_sec.max(1)), request).await {
-                Err(_) => {
-                    let _ = self
-                        .router
-                        .record_failure(lease, ProviderFailure::Timeout)
-                        .await;
-                    return Err(LlmError::Timeout.into());
-                }
-                Ok(Err(error)) => {
-                    let failure = if error.is_timeout() {
-                        ProviderFailure::Timeout
-                    } else {
-                        ProviderFailure::Transport
-                    };
-                    let llm_error = if error.is_timeout() {
-                        LlmError::Timeout
-                    } else {
-                        LlmError::Parse(error.to_string())
-                    };
-                    let _ = self.router.record_failure(lease, failure).await;
-                    return Err(llm_error.into());
-                }
-                Ok(Ok(response)) => response,
-            };
-
-        let status = response.status();
-        let retry_after = parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER));
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            let _ = self
-                .router
-                .record_failure(lease, ProviderFailure::Unauthorized)
-                .await;
-            return Err(LlmError::Unauthorized.into());
-        }
-        if !status.is_success() {
-            let status = status.as_u16();
-            let body = response.text().await.unwrap_or_default();
-            let failure = classify_http_failure(status, retry_after);
-            let _ = self.router.record_failure(lease, failure).await;
-            return Err(LlmError::Http { status, body }.into());
-        }
-
-        let parsed: TranscriptionResponse = match response.json().await {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                let _ = self
-                    .router
-                    .record_failure(lease, ProviderFailure::InvalidResponse)
-                    .await;
-                return Err(LlmError::Parse(error.to_string()).into());
-            }
-        };
-        let text = parsed.text.trim().to_string();
-        if text.is_empty() {
-            let _ = self
-                .router
-                .record_failure(lease, ProviderFailure::InvalidResponse)
-                .await;
-            Err(LlmError::Parse("语音识别结果为空".into()).into())
-        } else {
-            self.router.record_success(lease).await;
-            Ok(text)
-        }
-    }
-
-    /// Try routed transcription targets in order before returning a user-visible failure.
-    pub async fn transcribe_routed(
-        &self,
-        targets: &[ModelTarget],
-        audio: &[u8],
-        filename: &str,
-        timeout_sec: u64,
-    ) -> Result<String, RoutedLlmError> {
-        let mut last_error = None;
-        for target in targets {
-            match self
-                .transcribe_target(target, audio.to_vec(), filename, timeout_sec)
-                .await
-            {
-                Ok(text) => return Ok(text),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            LlmError::NotConfigured("没有满足 transcription 能力要求的模型".into()).into()
-        }))
-    }
-
-    pub fn user_visible_error(err: &LlmError) -> &'static str {
+    pub fn user_visible_error(err: &LlmError) -> String {
         match err {
-            LlmError::Timeout => LLM_TIMEOUT_MESSAGE,
-            LlmError::Unauthorized | LlmError::NotConfigured(_) => LLM_AUTH_MESSAGE,
-            _ => "模型暂时不可用，请稍后再试",
+            LlmError::Timeout => LLM_TIMEOUT_MESSAGE.into(),
+            LlmError::Unauthorized | LlmError::NotConfigured(_) => LLM_AUTH_MESSAGE.into(),
+            LlmError::Unavailable(_) => "模型服务暂时不可用，请稍后再试".into(),
+            LlmError::ToolAfterExecution(reason) => format!("工具执行失败：{reason}"),
+            LlmError::StreamInterrupted { reason, .. } => {
+                format!("模型流式输出中断：{reason}")
+            }
+            LlmError::Parse(_) => "模型返回内容异常，请重试或切换模型".into(),
+            LlmError::Http { .. } => "模型服务暂时不可用，请稍后再试".into(),
         }
     }
 }
@@ -779,30 +551,6 @@ pub(crate) fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) ->
     let retry_at = retry_at.with_timezone(&chrono::Utc);
     let seconds = retry_at.signed_duration_since(now).num_seconds();
     Some(Duration::from_secs(seconds.max(0) as u64))
-}
-
-async fn parse_chat_response(response: reqwest::Response) -> Result<String, LlmError> {
-    let status = response.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(LlmError::Unauthorized);
-    }
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(LlmError::Http {
-            status: status.as_u16(),
-            body,
-        });
-    }
-    let parsed: ChatCompletionResponse = response
-        .json()
-        .await
-        .map_err(|error| LlmError::Parse(error.to_string()))?;
-    parsed
-        .choices
-        .first()
-        .and_then(|choice| choice.message.content.clone())
-        .filter(|content| !content.trim().is_empty())
-        .ok_or_else(|| LlmError::Parse("空响应".into()))
 }
 
 #[cfg(test)]
@@ -834,7 +582,7 @@ mod tests {
             provider: "default".into(),
             upstream_id: "upstream-chat".into(),
             label: "test".into(),
-            capabilities: vec!["chat".into()],
+            vision: false,
         }];
         agent.provider_routing.enabled = true;
         agent
@@ -862,28 +610,14 @@ mod tests {
                     provider: "primary".into(),
                     upstream_id: "primary-vision-upstream".into(),
                     label: "primary vision".into(),
-                    capabilities: vec!["vision".into()],
+                    vision: true,
                 },
                 AgentModelConfig {
                     id: "fallback-vision".into(),
                     provider: "fallback".into(),
                     upstream_id: "fallback-vision-upstream".into(),
                     label: "fallback vision".into(),
-                    capabilities: vec!["vision".into()],
-                },
-                AgentModelConfig {
-                    id: "primary-stt".into(),
-                    provider: "primary".into(),
-                    upstream_id: "primary-stt-upstream".into(),
-                    label: "primary stt".into(),
-                    capabilities: vec!["transcription".into()],
-                },
-                AgentModelConfig {
-                    id: "fallback-stt".into(),
-                    provider: "fallback".into(),
-                    upstream_id: "fallback-stt-upstream".into(),
-                    label: "fallback stt".into(),
-                    capabilities: vec!["transcription".into()],
+                    vision: true,
                 },
             ],
             ..AgentConfig::default()
@@ -905,14 +639,20 @@ mod tests {
             .await;
 
         let client = OpenAiClient::new(test_agent(&server.uri()));
+        let target = client
+            .provider_router()
+            .resolve_model("gpt-4o-mini")
+            .expect("target");
         let reply = client
-            .chat(LlmChatRequest {
-                model_id: "gpt-4o-mini".into(),
-                system_prompt: "你是助手".into(),
-                user_message: "hi".into(),
-                timeout_sec: 5,
-                ..Default::default()
-            })
+            .chat_target(
+                &target,
+                LlmChatRequest {
+                    system_prompt: "你是助手".into(),
+                    user_message: "hi".into(),
+                    timeout_sec: 5,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("chat");
         assert_eq!(reply, "你好！");
@@ -932,13 +672,19 @@ mod tests {
         let mut agent = test_agent(&server.uri());
         agent.backend.api_key = NO_AUTH_API_KEY.into();
         let client = OpenAiClient::new(agent);
+        let target = client
+            .provider_router()
+            .resolve_model("anonymous-model")
+            .expect("target");
         let reply = client
-            .chat(LlmChatRequest {
-                model_id: "anonymous-model".into(),
-                user_message: "hi".into(),
-                timeout_sec: 5,
-                ..Default::default()
-            })
+            .chat_target(
+                &target,
+                LlmChatRequest {
+                    user_message: "hi".into(),
+                    timeout_sec: 5,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("anonymous chat");
         assert_eq!(reply, "匿名成功");
@@ -957,17 +703,23 @@ mod tests {
             .await;
 
         let client = OpenAiClient::new(test_agent(&server.uri()));
+        let target = client
+            .provider_router()
+            .resolve_model("gpt-4o-mini")
+            .expect("target");
         let err = client
-            .chat(LlmChatRequest {
-                model_id: "gpt-4o-mini".into(),
-                system_prompt: String::new(),
-                user_message: "hi".into(),
-                timeout_sec: 5,
-                ..Default::default()
-            })
+            .chat_target(
+                &target,
+                LlmChatRequest {
+                    system_prompt: String::new(),
+                    user_message: "hi".into(),
+                    timeout_sec: 5,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err, LlmError::Unauthorized));
+        assert!(matches!(err, RoutedLlmError::Llm(LlmError::Unauthorized)));
     }
 
     #[tokio::test]
@@ -987,13 +739,12 @@ mod tests {
         let client = OpenAiClient::new(agent);
         let target = client
             .provider_router()
-            .resolve_model("logical-chat", &["chat"])
+            .resolve_model("logical-chat")
             .expect("target");
         let result = client
             .chat_target(
                 &target,
                 LlmChatRequest {
-                    model_id: "must-not-be-sent".into(),
                     system_prompt: "sys".into(),
                     user_message: "hi".into(),
                     timeout_sec: 5,
@@ -1036,11 +787,9 @@ mod tests {
             .await;
 
         let client = OpenAiClient::new(media_routed_agent(&primary.uri(), &fallback.uri()));
-        let targets = client.provider_router().candidates(
-            "primary-vision",
-            &["fallback-vision".into()],
-            &["vision"],
-        );
+        let targets = client
+            .provider_router()
+            .vision_candidates("primary-vision", &["fallback-vision".into()]);
         let result = client
             .vision_routed(&targets, "描述图片", b"jpeg-data", "image/jpeg", 5)
             .await
@@ -1057,48 +806,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn routed_transcription_uses_other_url_after_server_failure() {
-        let primary = MockServer::start().await;
-        let fallback = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(503))
-            .expect(1)
-            .mount(&primary)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/audio/transcriptions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"text": "备用语音成功"})),
-            )
-            .expect(1)
-            .mount(&fallback)
-            .await;
-
-        let client = OpenAiClient::new(media_routed_agent(&primary.uri(), &fallback.uri()));
-        let targets = client.provider_router().candidates(
-            "primary-stt",
-            &["fallback-stt".into()],
-            &["transcription"],
-        );
-        let result = client
-            .transcribe_routed(&targets, b"ogg-data", "voice.ogg", 5)
-            .await
-            .expect("fallback transcription");
-
-        assert_eq!(result, "备用语音成功");
-        assert_eq!(
-            client.provider_router().health_snapshot("primary").await,
-            Some(crate::ProviderHealthSnapshot::Healthy)
-        );
-        assert_eq!(
-            client.provider_router().health_snapshot("fallback").await,
-            Some(crate::ProviderHealthSnapshot::Healthy)
-        );
-    }
-
     #[test]
     fn retry_after_supports_delta_seconds() {
         let value = reqwest::header::HeaderValue::from_static("47");
@@ -1106,5 +813,20 @@ mod tests {
             parse_retry_after(Some(&value)),
             Some(Duration::from_secs(47))
         );
+    }
+
+    #[test]
+    fn user_visible_tool_error_keeps_the_real_reason() {
+        let message =
+            OpenAiClient::user_visible_error(&LlmError::ToolAfterExecution("域名解析超时".into()));
+        assert_eq!(message, "工具执行失败：域名解析超时");
+    }
+
+    #[test]
+    fn provider_cooldown_is_not_reported_as_invalid_credentials() {
+        let message = OpenAiClient::user_visible_error(&LlmError::Unavailable(
+            "provider `aperture` 正在冷却".into(),
+        ));
+        assert_eq!(message, "模型服务暂时不可用，请稍后再试");
     }
 }

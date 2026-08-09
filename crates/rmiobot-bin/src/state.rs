@@ -1,17 +1,18 @@
-use rmiobot_agent::OpenAiClient;
+use rmiobot_agent::LlmRuntime;
 use rmiobot_config::AppConfig;
-use rmiobot_pipeline::ChatPipeline;
+use rmiobot_pipeline::{BotConversationStore, ChatPipeline};
 use rmiobot_storage::{
-    BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MessageCacheStore,
-    ModerationRecordsRepo, SessionSettingsRepo, SpamWarningsRepo,
+    BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MediaLearningStore,
+    MessageCacheStore, ModerationRecordsRepo, SessionSettingsRepo, SpamWarningsRepo,
 };
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
-    pub agent_client: OpenAiClient,
+    pub llm: LlmRuntime,
     pub pipeline: Arc<ChatPipeline>,
+    pub bot_conversations: Arc<BotConversationStore>,
     pub groups: GroupSettingsRepo,
     pub bayes: BayesStore,
     pub warnings: SpamWarningsRepo,
@@ -19,6 +20,7 @@ pub struct AppState {
     pub bot_guard: BotGuardRepo,
     pub conversations: ConversationStore,
     pub message_cache: MessageCacheStore,
+    pub media_learning: MediaLearningStore,
     pub rag: Option<Arc<crate::rag::RagRuntime>>,
     pub sessions: SessionSettingsRepo,
     pub throttle: Arc<crate::throttle::ChatThrottle>,

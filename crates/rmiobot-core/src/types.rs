@@ -71,6 +71,12 @@ pub struct IncomingChatContext {
     pub message_text: String,
     pub reply_to_message_id: Option<i32>,
     pub reply_to_user_id: Option<i64>,
+    /// 被回复消息的可读发送者名称，仅用于当前一次模型请求。
+    #[serde(default)]
+    pub reply_to_sender_name: Option<String>,
+    /// 被回复消息的文本、caption 或媒体占位符，仅用于当前一次模型请求。
+    #[serde(default)]
+    pub reply_to_message_text: Option<String>,
     /// Telegram 已证明该消息由当前群的匿名管理员身份发出。
     pub operator_is_anonymous_admin: bool,
     pub has_voice: bool,

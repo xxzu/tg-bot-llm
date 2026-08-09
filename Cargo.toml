@@ -43,7 +43,6 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 futures-util = "0.3"
 base64 = "0.22"
-dotenvy = "0.15"
 fs2 = "0.4"
 grammers-client = "0.10"
 grammers-mtsender = "0.10"

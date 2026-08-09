@@ -3,11 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
-    pub secrets_env_file: String,
-    #[serde(default)]
-    pub token: String,
-    #[serde(default)]
-    pub production_token: String,
+    pub telegram: TelegramConfig,
     #[serde(default)]
     pub owners: Vec<i64>,
     #[serde(default = "default_lang")]
@@ -34,6 +30,13 @@ pub struct AppConfig {
     pub runtime: RuntimeConfig,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelegramConfig {
+    /// Telegram BotFather token。生产环境应使用 `env:TELEGRAM_BOT_TOKEN` 引用。
+    #[serde(default)]
+    pub token: String,
+}
+
 fn default_lang() -> String {
     "zh-CN".to_string()
 }
@@ -55,9 +58,10 @@ pub struct AgentConfig {
     pub system_prompt: String,
     #[serde(default = "default_model")]
     pub default_model: String,
+    /// 兼容旧配置；模型选择现为唯一入口，不再用固定工具模型覆盖用户选择。
     #[serde(default)]
     pub tool_model: String,
-    /// 普通对话失败时按顺序尝试的模型；工具循环不会使用该列表。
+    /// 对话失败后的统一候选列表；工具模式同样使用，并按模型能力决定是否启用工具。
     #[serde(default)]
     pub fallback_models: Vec<String>,
     #[serde(default)]
@@ -131,6 +135,7 @@ impl Default for AgentConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AgentModelConfig {
     /// 菜单、数据库和 fallback_models 使用的稳定逻辑 ID。
     pub id: String,
@@ -142,8 +147,10 @@ pub struct AgentModelConfig {
     pub upstream_id: String,
     #[serde(default)]
     pub label: String,
+    /// 是否支持视觉输入。普通聊天、流式输出和工具调用是所有聊天模型的统一能力，
+    /// 不再通过模型元数据逐项声明。
     #[serde(default)]
-    pub capabilities: Vec<String>,
+    pub vision: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,10 +551,6 @@ pub struct RuntimeConfig {
     pub mode: String,
     #[serde(default = "default_lock_file")]
     pub lock_file: String,
-    #[serde(default)]
-    pub use_production_token: bool,
-    #[serde(default)]
-    pub gray_validation_receipt: String,
 }
 
 impl Default for RuntimeConfig {
@@ -555,8 +558,6 @@ impl Default for RuntimeConfig {
         Self {
             mode: default_runtime_mode(),
             lock_file: default_lock_file(),
-            use_production_token: false,
-            gray_validation_receipt: String::new(),
         }
     }
 }

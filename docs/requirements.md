@@ -62,6 +62,7 @@
 | AI-10 | Agent 工具调用 | P1 | ✅ 自研 runner + 真实工具 |
 | AI-11 | 群/私聊 system prompt 覆盖 | P2 | ✅ 群 `/prompt` |
 | AI-12 | 语音 STT/TTS | P3 | gemini 已有，Rust 后期 |
+| AI-13 | 群内其他 Bot 回复开关 + 每个对端固定 10 轮会话 | P1 | ✅ 非滑动窗口，耗尽后需新消息重新触发 |
 
 ---
 
@@ -73,7 +74,7 @@
 | MOD-02 | AI tools 群管执法 | P2 | ✅ 权限/目标/群策略三重校验 |
 | MOD-03 | /ban /mute /warn 等命令 | P2 | ✅ |
 | MOD-04 | bot_guard 新机器人宽限禁言 | P2 | ✅ 持久化并重启恢复 |
-| MOD-05 | /config 群功能面板 | P1 | ✅ 7 项 ground truth 全对齐 |
+| MOD-05 | /config 群功能面板 | P1 | ✅ 8 项开关，含“回复其他机器人” |
 | MOD-06 | 配置热重载 /reload | P2 | owner only |
 
 ---
@@ -121,7 +122,7 @@
 |----|------|--------|---------------|--------|
 | ML-01 | 续聊相关性 judge | ✅ 推荐 Q4 小模型 | small model chat | P0 |
 | ML-02 | 文本 embedding | ✅ BERT/JinaBERT | 关闭语义功能 | P2 |
-| ML-03 | 贴纸语义检索 | ✅ embedding + vec DB | kmua sticker_vec 对标 | P3 |
+| ML-03 | 贴纸检索 | ✅ 当前聊天元数据/视觉描述检索；向量语义检索后续增强 | kmua sticker_vec 对标 | P3 |
 | ML-04 | 本地主 LLM | ⚠️ 可选 ≤3B | 默认 API | P3 |
 | ML-05 | Whisper STT | ⚠️ candle-whisper 可能 | 外部 STT API | P3 |
 | ML-06 | 贝叶斯 spam | ❌ 不用 candle | 传统 NB / 规则 | P2 |

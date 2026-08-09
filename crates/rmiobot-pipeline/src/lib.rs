@@ -1,5 +1,6 @@
 #![deny(unused_must_use)]
 
+pub mod bot_conversation;
 pub mod bot_guard;
 pub mod context;
 pub mod dispatch;
@@ -13,8 +14,9 @@ pub mod spam_enforcement;
 pub mod stream;
 pub mod trigger;
 
+pub use bot_conversation::{BotConversationStore, BotConversationTurn, BOT_CONVERSATION_MAX_TURNS};
 pub use context::build_incoming_context;
-pub use dispatch::{MockDispatcher, ResponseDispatcher};
+pub use dispatch::{LlmInvoker, MockLlmInvoker};
 pub use follow_up::FollowUpStore;
 pub use pipeline::ChatPipeline;
 pub use pre_gate::{classify_for_pre_gate, PreGateDeps, PreGateMessageOpts};

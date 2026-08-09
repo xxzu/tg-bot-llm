@@ -1,6 +1,6 @@
 use rmiobot_config::AppConfig;
 use rmiobot_core::{ChatType, TriggerKind};
-use rmiobot_pipeline::{build_incoming_context, ChatPipeline, FollowUpStore, MockDispatcher};
+use rmiobot_pipeline::{build_incoming_context, ChatPipeline, FollowUpStore, MockLlmInvoker};
 use std::sync::Arc;
 
 fn test_config() -> AppConfig {
@@ -10,7 +10,7 @@ fn test_config() -> AppConfig {
 #[tokio::test]
 async fn full_flow_spam_pre_gate_blocks_pipeline() {
     let cfg = test_config();
-    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("should not send")));
+    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("should not send")));
 
     let ctx = build_incoming_context(
         1,
@@ -18,6 +18,8 @@ async fn full_flow_spam_pre_gate_blocks_pipeline() {
         ChatType::Supergroup,
         1,
         "加微信刷单日赚",
+        None,
+        None,
         None,
         None,
         false,
@@ -35,7 +37,7 @@ async fn full_flow_spam_pre_gate_blocks_pipeline() {
 #[tokio::test]
 async fn full_flow_explicit_mention_to_mock_reply() {
     let cfg = test_config();
-    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("integration reply")));
+    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("integration reply")));
 
     let ctx = build_incoming_context(
         1,
@@ -43,6 +45,8 @@ async fn full_flow_explicit_mention_to_mock_reply() {
         ChatType::Supergroup,
         1,
         "hello bot",
+        None,
+        None,
         None,
         None,
         false,
@@ -68,7 +72,7 @@ async fn full_flow_follow_up_after_bot_reply() {
 
     let pipeline = ChatPipeline::with_store(
         &cfg,
-        Arc::new(MockDispatcher::new("second reply")),
+        Arc::new(MockLlmInvoker::new("second reply")),
         Arc::new(rmiobot_core::FailOpenJudge),
         store,
     );
@@ -79,6 +83,8 @@ async fn full_flow_follow_up_after_bot_reply() {
         ChatType::Supergroup,
         51,
         "接着问",
+        None,
+        None,
         None,
         None,
         false,
@@ -98,7 +104,7 @@ async fn full_flow_follow_up_after_bot_reply() {
 #[tokio::test]
 async fn full_flow_ai_disabled_keyword_fallback() {
     let cfg = test_config();
-    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockDispatcher::new("should not use")));
+    let pipeline = ChatPipeline::new(&cfg, Arc::new(MockLlmInvoker::new("should not use")));
 
     let ctx = build_incoming_context(
         1,
@@ -106,6 +112,8 @@ async fn full_flow_ai_disabled_keyword_fallback() {
         ChatType::Supergroup,
         1,
         "你好",
+        None,
+        None,
         None,
         None,
         false,
@@ -127,7 +135,7 @@ async fn full_flow_output_segmentation_recorded() {
     let store = Arc::new(FollowUpStore::new());
     let pipeline = ChatPipeline::with_store(
         &cfg,
-        Arc::new(MockDispatcher::new("a\n\nb\n\nc")),
+        Arc::new(MockLlmInvoker::new("a\n\nb\n\nc")),
         Arc::new(rmiobot_core::FailOpenJudge),
         store.clone(),
     );
@@ -138,6 +146,8 @@ async fn full_flow_output_segmentation_recorded() {
         ChatType::Supergroup,
         1,
         "hi",
+        None,
+        None,
         None,
         None,
         false,

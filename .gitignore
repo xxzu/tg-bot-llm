@@ -5,5 +5,8 @@
 /.env
 /config/local.toml
 /config/settings.toml
+/config/secrets.env
 *.session
 /commands_hash
+/core
+/core.*

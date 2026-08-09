@@ -1,4 +1,3 @@
-use crate::client::LlmError;
 use rmiobot_config::{AgentConfig, AgentModelConfig, AgentProviderConfig, ProviderRoutingConfig};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -17,19 +16,21 @@ pub struct ModelTarget {
     pub logical_id: String,
     pub upstream_id: String,
     pub provider_name: String,
-    pub capabilities: Vec<String>,
+    pub vision: bool,
     provider: Arc<AgentProviderConfig>,
 }
 
 impl ModelTarget {
-    pub fn supports(&self, capability: &str) -> bool {
-        self.capabilities
-            .iter()
-            .any(|candidate| candidate == capability)
+    pub fn supports_vision(&self) -> bool {
+        self.vision
     }
 
     pub(crate) fn provider(&self) -> &AgentProviderConfig {
         self.provider.as_ref()
+    }
+
+    fn health_key(&self) -> String {
+        route_health_key(&self.provider_name, &self.upstream_id)
     }
 }
 
@@ -40,7 +41,7 @@ impl fmt::Debug for ModelTarget {
             .field("logical_id", &self.logical_id)
             .field("upstream_id", &self.upstream_id)
             .field("provider_name", &self.provider_name)
-            .field("capabilities", &self.capabilities)
+            .field("vision", &self.vision)
             .finish_non_exhaustive()
     }
 }
@@ -55,26 +56,6 @@ pub enum ProviderFailure {
     ModelOrRequest,
     InvalidResponse,
     StreamInterrupted,
-}
-
-impl ProviderFailure {
-    pub fn from_llm_error(error: &LlmError) -> Self {
-        match error {
-            LlmError::Http { status: 429, .. } => Self::RateLimited { retry_after: None },
-            LlmError::Http { status, .. } if (500..=599).contains(status) => {
-                Self::Server { status: *status }
-            }
-            LlmError::Http { .. } | LlmError::NotConfigured(_) => Self::ModelOrRequest,
-            LlmError::Timeout => Self::Timeout,
-            LlmError::Unauthorized => Self::Unauthorized,
-            // The legacy error currently combines invalid JSON and transport errors. Treat it as
-            // an invalid response until the client can classify transport errors independently;
-            // cooling a whole provider on one model's malformed response is too aggressive.
-            LlmError::Parse(_) => Self::InvalidResponse,
-            LlmError::ToolAfterExecution(_) => Self::InvalidResponse,
-            LlmError::StreamInterrupted { .. } => Self::StreamInterrupted,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +90,7 @@ pub enum ProviderUnavailable {
     Unknown { provider: String },
 }
 
+#[cfg(test)]
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RouteError {
     #[error("没有满足能力要求的模型")]
@@ -123,16 +105,13 @@ pub enum RouteError {
 
 #[derive(Debug)]
 pub struct ProviderLease {
-    provider_name: String,
+    route_key: String,
     generation: u64,
     half_open_probe: bool,
 }
 
 impl ProviderLease {
-    pub fn provider_name(&self) -> &str {
-        &self.provider_name
-    }
-
+    #[cfg(test)]
     pub fn is_half_open_probe(&self) -> bool {
         self.half_open_probe
     }
@@ -183,6 +162,8 @@ struct ProviderRouterInner {
     models: HashMap<String, AgentModelConfig>,
     legacy_provider_name: String,
     config: ProviderRoutingConfig,
+    // Health is scoped to a concrete provider/model route. A multi-model gateway such as
+    // Aperture must not lose every model because one upstream route times out or is rate-limited.
     health: Mutex<HashMap<String, ProviderHealth>>,
     clock: Arc<dyn RouterClock>,
 }
@@ -229,16 +210,28 @@ impl ProviderRouter {
             providers.insert(name, Arc::new(provider));
         }
 
-        let health = providers
-            .keys()
-            .map(|name| (name.clone(), ProviderHealth::default()))
-            .collect();
         let models = agent
             .models
             .iter()
             .cloned()
             .map(|model| (model.id.clone(), model))
             .collect();
+        let mut health = HashMap::new();
+        for model in agent.models.iter() {
+            let provider_name = if model.provider.trim().is_empty() {
+                legacy_provider_name.clone()
+            } else {
+                normalized_provider_name(&model.provider)
+            };
+            let upstream_id = if model.upstream_id.trim().is_empty() {
+                model.id.as_str()
+            } else {
+                model.upstream_id.as_str()
+            };
+            health
+                .entry(route_health_key(&provider_name, upstream_id))
+                .or_insert_with(ProviderHealth::default);
+        }
 
         Self {
             inner: Arc::new(ProviderRouterInner {
@@ -253,28 +246,19 @@ impl ProviderRouter {
         }
     }
 
-    pub fn routing_config(&self) -> &ProviderRoutingConfig {
-        &self.inner.config
-    }
-
-    /// Resolve logical model IDs, filter by capabilities and enforce provider priority.
+    /// Resolve logical model IDs and enforce provider priority.
     ///
     /// A compatible explicit selection is always attempted first, even when its provider has a
     /// lower fixed priority. Remaining fallbacks retain fixed provider priority and source order;
     /// provider health never changes that configured fallback order.
-    pub fn candidates(
-        &self,
-        selected_model: &str,
-        fallback_models: &[String],
-        required_capabilities: &[&str],
-    ) -> Vec<ModelTarget> {
+    pub fn candidates(&self, selected_model: &str, fallback_models: &[String]) -> Vec<ModelTarget> {
         let selected_model = selected_model.trim();
         let mut seen = HashSet::new();
         if !selected_model.is_empty() {
             seen.insert(selected_model.to_string());
         }
         let selected = (!selected_model.is_empty())
-            .then(|| self.resolve_model(selected_model, required_capabilities))
+            .then(|| self.resolve_model(selected_model))
             .flatten();
 
         let mut resolved: Vec<(usize, ModelTarget)> = fallback_models
@@ -285,7 +269,7 @@ impl ProviderRouter {
             .enumerate()
             .filter(|(_, logical_id)| seen.insert((*logical_id).to_string()))
             .filter_map(|(source_order, logical_id)| {
-                self.resolve_model(logical_id, required_capabilities)
+                self.resolve_model(logical_id)
                     .map(|target| (source_order, target))
             })
             .collect();
@@ -318,11 +302,7 @@ impl ProviderRouter {
             .collect()
     }
 
-    pub fn resolve_model(
-        &self,
-        logical_id: &str,
-        required_capabilities: &[&str],
-    ) -> Option<ModelTarget> {
+    pub fn resolve_model(&self, logical_id: &str) -> Option<ModelTarget> {
         let Some(model) = self.inner.models.get(logical_id) else {
             // Legacy configurations allowed an empty model registry and sent the configured model
             // ID directly to `agent.backend`. Preserve that behaviour during router migration.
@@ -336,21 +316,12 @@ impl ProviderRouter {
                     logical_id: logical_id.to_string(),
                     upstream_id: logical_id.to_string(),
                     provider_name: self.inner.legacy_provider_name.clone(),
-                    capabilities: required_capabilities
-                        .iter()
-                        .map(|capability| (*capability).to_string())
-                        .collect(),
+                    vision: false,
                     provider,
                 });
             }
             return None;
         };
-        if required_capabilities
-            .iter()
-            .any(|required| !model.capabilities.iter().any(|actual| actual == required))
-        {
-            return None;
-        }
         let provider_name = if model.provider.trim().is_empty() {
             self.inner.legacy_provider_name.clone()
         } else {
@@ -366,9 +337,22 @@ impl ProviderRouter {
             logical_id: model.id.clone(),
             upstream_id,
             provider_name,
-            capabilities: model.capabilities.clone(),
+            vision: model.vision,
             provider,
         })
+    }
+
+    /// Vision is the only model-specific capability. Chat, streaming and tools are part of the
+    /// common invocation contract and therefore never participate in routing.
+    pub fn vision_candidates(
+        &self,
+        selected_model: &str,
+        fallback_models: &[String],
+    ) -> Vec<ModelTarget> {
+        self.candidates(selected_model, fallback_models)
+            .into_iter()
+            .filter(ModelTarget::supports_vision)
+            .collect()
     }
 
     pub async fn acquire(
@@ -380,14 +364,15 @@ impl ProviderRouter {
                 provider: target.provider_name.clone(),
             });
         }
+        let route_key = target.health_key();
         if !self.inner.config.enabled {
-            let health = self.inner.health.lock().await;
+            let mut health = self.inner.health.lock().await;
             let generation = health
-                .get(&target.provider_name)
-                .map(|entry| entry.generation)
-                .unwrap_or_default();
+                .entry(route_key.clone())
+                .or_insert_with(ProviderHealth::default)
+                .generation;
             return Ok(ProviderLease {
-                provider_name: target.provider_name.clone(),
+                route_key,
                 generation,
                 half_open_probe: false,
             });
@@ -395,15 +380,12 @@ impl ProviderRouter {
 
         let now = self.inner.clock.now();
         let mut health = self.inner.health.lock().await;
-        let state =
-            health
-                .get_mut(&target.provider_name)
-                .ok_or_else(|| ProviderUnavailable::Unknown {
-                    provider: target.provider_name.clone(),
-                })?;
+        let state = health
+            .entry(route_key.clone())
+            .or_insert_with(ProviderHealth::default);
         match &mut state.status {
             ProviderStatus::Healthy => Ok(ProviderLease {
-                provider_name: target.provider_name.clone(),
+                route_key,
                 generation: state.generation,
                 half_open_probe: false,
             }),
@@ -417,7 +399,7 @@ impl ProviderRouter {
                     probe_in_flight: true,
                 };
                 Ok(ProviderLease {
-                    provider_name: target.provider_name.clone(),
+                    route_key,
                     generation: state.generation,
                     half_open_probe: true,
                 })
@@ -435,7 +417,7 @@ impl ProviderRouter {
                     probe_in_flight: true,
                 };
                 Ok(ProviderLease {
-                    provider_name: target.provider_name.clone(),
+                    route_key,
                     generation: state.generation,
                     half_open_probe: true,
                 })
@@ -446,6 +428,7 @@ impl ProviderRouter {
         }
     }
 
+    #[cfg(test)]
     pub async fn first_available(
         &self,
         targets: &[ModelTarget],
@@ -456,15 +439,16 @@ impl ProviderRouter {
         let mut next_retry_after: Option<Duration> = None;
         let mut cooling_count = 0;
         let mut disabled_count = 0;
-        let mut unavailable_providers = HashSet::new();
+        let mut unavailable_routes = HashSet::new();
         for target in targets {
-            if unavailable_providers.contains(&target.provider_name) {
+            let route_key = target.health_key();
+            if unavailable_routes.contains(&route_key) {
                 continue;
             }
             match self.acquire(target).await {
                 Ok(lease) => return Ok((target.clone(), lease)),
                 Err(ProviderUnavailable::Cooling { remaining, .. }) => {
-                    unavailable_providers.insert(target.provider_name.clone());
+                    unavailable_routes.insert(route_key);
                     cooling_count += 1;
                     next_retry_after = Some(
                         next_retry_after
@@ -473,12 +457,12 @@ impl ProviderRouter {
                     );
                 }
                 Err(ProviderUnavailable::ProbeInFlight { .. }) => {
-                    unavailable_providers.insert(target.provider_name.clone());
+                    unavailable_routes.insert(route_key);
                     cooling_count += 1;
                 }
                 Err(ProviderUnavailable::Disabled { .. })
                 | Err(ProviderUnavailable::Unknown { .. }) => {
-                    unavailable_providers.insert(target.provider_name.clone());
+                    unavailable_routes.insert(route_key);
                     disabled_count += 1;
                 }
             }
@@ -495,7 +479,7 @@ impl ProviderRouter {
             return;
         }
         let mut health = self.inner.health.lock().await;
-        let Some(state) = health.get_mut(&lease.provider_name) else {
+        let Some(state) = health.get_mut(&lease.route_key) else {
             return;
         };
         if state.generation != lease.generation {
@@ -516,7 +500,7 @@ impl ProviderRouter {
             return FailureDisposition::ModelOnly;
         }
         let mut health = self.inner.health.lock().await;
-        let Some(state) = health.get_mut(&lease.provider_name) else {
+        let Some(state) = health.get_mut(&lease.route_key) else {
             return FailureDisposition::IgnoredStaleLease;
         };
         if state.generation != lease.generation {
@@ -601,23 +585,15 @@ impl ProviderRouter {
         }
     }
 
+    #[cfg(test)]
     pub async fn health_snapshot(&self, provider_name: &str) -> Option<ProviderHealthSnapshot> {
         let now = self.inner.clock.now();
         let health = self.inner.health.lock().await;
-        let state = health.get(&normalized_provider_name(provider_name))?;
-        Some(match &state.status {
-            ProviderStatus::Healthy => ProviderHealthSnapshot::Healthy,
-            ProviderStatus::Open { until } if *until > now => ProviderHealthSnapshot::Cooling {
-                remaining: until.saturating_duration_since(now),
-            },
-            ProviderStatus::Open { .. } => ProviderHealthSnapshot::HalfOpen {
-                probe_in_flight: false,
-            },
-            ProviderStatus::HalfOpen { probe_in_flight } => ProviderHealthSnapshot::HalfOpen {
-                probe_in_flight: *probe_in_flight,
-            },
-            ProviderStatus::Disabled => ProviderHealthSnapshot::Disabled,
-        })
+        let provider_name = normalized_provider_name(provider_name);
+        self.inner
+            .providers
+            .contains_key(&provider_name)
+            .then(|| aggregate_provider_health(&health, &provider_name, now))
     }
 
     /// Return every configured provider's public health state in fixed-priority order.
@@ -626,33 +602,16 @@ impl ProviderRouter {
     pub async fn health_snapshots(&self) -> Vec<(String, u32, ProviderHealthSnapshot)> {
         let now = self.inner.clock.now();
         let health = self.inner.health.lock().await;
-        let mut snapshots: Vec<_> = health
+        let mut snapshots: Vec<_> = self
+            .inner
+            .provider_priorities
             .iter()
-            .map(|(name, state)| {
-                let snapshot = match &state.status {
-                    ProviderStatus::Healthy => ProviderHealthSnapshot::Healthy,
-                    ProviderStatus::Open { until } if *until > now => {
-                        ProviderHealthSnapshot::Cooling {
-                            remaining: until.saturating_duration_since(now),
-                        }
-                    }
-                    ProviderStatus::Open { .. } => ProviderHealthSnapshot::HalfOpen {
-                        probe_in_flight: false,
-                    },
-                    ProviderStatus::HalfOpen { probe_in_flight } => {
-                        ProviderHealthSnapshot::HalfOpen {
-                            probe_in_flight: *probe_in_flight,
-                        }
-                    }
-                    ProviderStatus::Disabled => ProviderHealthSnapshot::Disabled,
-                };
-                let priority = self
-                    .inner
-                    .provider_priorities
-                    .get(name)
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                (name.clone(), priority, snapshot)
+            .map(|(name, priority)| {
+                (
+                    name.clone(),
+                    *priority,
+                    aggregate_provider_health(&health, name, now),
+                )
             })
             .collect();
         snapshots.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -675,6 +634,64 @@ fn normalized_provider_name(name: &str) -> String {
         LEGACY_PROVIDER_NAME.to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+fn route_health_key(provider_name: &str, upstream_id: &str) -> String {
+    format!("{provider_name}\u{1f}{upstream_id}")
+}
+
+fn aggregate_provider_health(
+    health: &HashMap<String, ProviderHealth>,
+    provider_name: &str,
+    now: Instant,
+) -> ProviderHealthSnapshot {
+    let prefix = format!("{provider_name}\u{1f}");
+    let mut has_route = false;
+    let mut has_healthy_route = false;
+    let mut has_half_open_ready = false;
+    let mut probe_in_flight = false;
+    let mut earliest_retry = None;
+    for state in health
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, state)| state)
+    {
+        has_route = true;
+        match &state.status {
+            ProviderStatus::Healthy => has_healthy_route = true,
+            ProviderStatus::Open { until } if *until <= now => has_half_open_ready = true,
+            ProviderStatus::HalfOpen {
+                probe_in_flight: false,
+            } => has_half_open_ready = true,
+            ProviderStatus::HalfOpen {
+                probe_in_flight: true,
+            } => probe_in_flight = true,
+            ProviderStatus::Open { until } => {
+                let remaining = until.saturating_duration_since(now);
+                earliest_retry = Some(
+                    earliest_retry
+                        .map(|current: Duration| current.min(remaining))
+                        .unwrap_or(remaining),
+                );
+            }
+            ProviderStatus::Disabled => {}
+        }
+    }
+    if !has_route || has_healthy_route {
+        ProviderHealthSnapshot::Healthy
+    } else if has_half_open_ready {
+        ProviderHealthSnapshot::HalfOpen {
+            probe_in_flight: false,
+        }
+    } else if probe_in_flight {
+        ProviderHealthSnapshot::HalfOpen {
+            probe_in_flight: true,
+        }
+    } else if let Some(remaining) = earliest_retry {
+        ProviderHealthSnapshot::Cooling { remaining }
+    } else {
+        ProviderHealthSnapshot::Disabled
     }
 }
 
@@ -712,11 +729,11 @@ mod tests {
         }
     }
 
-    fn model(id: &str, provider: &str, capabilities: &[&str]) -> AgentModelConfig {
+    fn model(id: &str, provider: &str, vision: bool) -> AgentModelConfig {
         AgentModelConfig {
             id: id.into(),
             label: id.into(),
-            capabilities: capabilities.iter().map(ToString::to_string).collect(),
+            vision,
             provider: provider.into(),
             upstream_id: format!("upstream-{id}"),
         }
@@ -727,9 +744,9 @@ mod tests {
             backend: provider("openrouter", 10),
             providers: vec![provider("nvidia", 20), provider("azure", 30)],
             models: vec![
-                model("primary", "openrouter", &["chat", "tools", "stream"]),
-                model("azure-chat", "azure", &["chat"]),
-                model("nvidia-tools", "nvidia", &["chat", "tools", "stream"]),
+                model("primary", "openrouter", false),
+                model("azure-chat", "azure", true),
+                model("nvidia-tools", "nvidia", false),
             ],
             ..AgentConfig::default()
         };
@@ -758,11 +775,8 @@ mod tests {
     #[test]
     fn default_selection_keeps_fixed_provider_fallback_order() {
         let router = ProviderRouter::new(&test_agent());
-        let candidates = router.candidates(
-            "primary",
-            &["azure-chat".into(), "nvidia-tools".into()],
-            &["chat"],
-        );
+        let candidates =
+            router.candidates("primary", &["azure-chat".into(), "nvidia-tools".into()]);
         let ids: Vec<_> = candidates
             .iter()
             .map(|target| target.logical_id.as_str())
@@ -777,7 +791,6 @@ mod tests {
         let candidates = router.candidates(
             "nvidia-tools",
             &["azure-chat".into(), "nvidia-tools".into(), "primary".into()],
-            &["chat"],
         );
         assert_eq!(
             candidates
@@ -789,19 +802,16 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_selection_degrades_to_fixed_provider_order() {
+    fn vision_candidates_are_the_only_feature_filtered_route() {
         let router = ProviderRouter::new(&test_agent());
-        let tools = router.candidates(
-            "azure-chat",
-            &["nvidia-tools".into(), "primary".into()],
-            &["chat", "tools"],
-        );
+        let vision =
+            router.vision_candidates("azure-chat", &["nvidia-tools".into(), "primary".into()]);
         assert_eq!(
-            tools
+            vision
                 .iter()
                 .map(|target| target.logical_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["primary", "nvidia-tools"]
+            vec!["azure-chat"]
         );
     }
 
@@ -813,7 +823,6 @@ mod tests {
         let candidates = router.candidates(
             "nvidia-tools",
             &["nvidia-tools".into(), "azure-chat".into(), "primary".into()],
-            &["chat"],
         );
 
         assert_eq!(
@@ -830,23 +839,19 @@ mod tests {
         let mut agent = test_agent();
         agent.models.clear();
         let router = ProviderRouter::new(&agent);
-        let targets = router.candidates("legacy-upstream-id", &[], &["chat"]);
+        let targets = router.candidates("legacy-upstream-id", &[]);
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].logical_id, "legacy-upstream-id");
         assert_eq!(targets[0].upstream_id, "legacy-upstream-id");
         assert_eq!(targets[0].provider_name, "openrouter");
-        assert!(targets[0].supports("chat"));
+        assert!(!targets[0].supports_vision());
     }
 
     #[tokio::test]
     async fn rate_limit_immediately_cools_and_skips_primary() {
         let (router, _) = router_with_clock();
-        let targets = router.candidates(
-            "primary",
-            &["nvidia-tools".into(), "azure-chat".into()],
-            &["chat"],
-        );
+        let targets = router.candidates("primary", &["nvidia-tools".into(), "azure-chat".into()]);
         let primary = targets[0].clone();
         let lease = router.acquire(&primary).await.expect("primary lease");
         let disposition = router
@@ -867,9 +872,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_gateway_model_cooling_does_not_block_another_route() {
+        let mut agent = test_agent();
+        agent
+            .models
+            .push(model("gateway-backup", "openrouter", false));
+        let clock = Arc::new(ManualClock {
+            offset: StdMutex::new(Duration::ZERO),
+            base: Instant::now(),
+        });
+        let router = ProviderRouter::new_with_clock(&agent, clock);
+        let targets = router.candidates("primary", &["gateway-backup".into()]);
+
+        let lease = router.acquire(&targets[0]).await.expect("primary lease");
+        assert_eq!(
+            router
+                .record_failure(
+                    lease,
+                    ProviderFailure::RateLimited {
+                        retry_after: Some(Duration::from_secs(45)),
+                    },
+                )
+                .await,
+            FailureDisposition::Cooling(Duration::from_secs(45))
+        );
+
+        assert!(matches!(
+            router.acquire(&targets[0]).await,
+            Err(ProviderUnavailable::Cooling { .. })
+        ));
+        assert!(router.acquire(&targets[1]).await.is_ok());
+        assert_eq!(
+            router.health_snapshot("openrouter").await,
+            Some(ProviderHealthSnapshot::Healthy)
+        );
+    }
+
+    #[tokio::test]
     async fn timeout_threshold_and_half_open_single_probe() {
         let (router, clock) = router_with_clock();
-        let target = router.resolve_model("primary", &["chat"]).expect("target");
+        let target = router.resolve_model("primary").expect("target");
 
         let first = router.acquire(&target).await.expect("first");
         assert_eq!(
@@ -911,9 +953,7 @@ mod tests {
     #[tokio::test]
     async fn unauthorized_disables_provider() {
         let (router, _) = router_with_clock();
-        let target = router
-            .resolve_model("nvidia-tools", &["chat"])
-            .expect("target");
+        let target = router.resolve_model("nvidia-tools").expect("target");
         let lease = router.acquire(&target).await.expect("lease");
         assert_eq!(
             router
@@ -930,9 +970,7 @@ mod tests {
     #[tokio::test]
     async fn public_health_snapshots_are_priority_ordered_and_redacted() {
         let (router, _) = router_with_clock();
-        let target = router
-            .resolve_model("nvidia-tools", &["chat"])
-            .expect("target");
+        let target = router.resolve_model("nvidia-tools").expect("target");
         let lease = router.acquire(&target).await.expect("lease");
         let _ = router
             .record_failure(lease, ProviderFailure::Unauthorized)
@@ -952,11 +990,7 @@ mod tests {
     #[tokio::test]
     async fn all_cooling_returns_earliest_retry_without_probe() {
         let (router, _) = router_with_clock();
-        let targets = router.candidates(
-            "primary",
-            &["nvidia-tools".into(), "azure-chat".into()],
-            &["chat"],
-        );
+        let targets = router.candidates("primary", &["nvidia-tools".into(), "azure-chat".into()]);
         for (index, target) in targets.iter().enumerate() {
             let lease = router.acquire(target).await.expect("lease");
             let _ = router

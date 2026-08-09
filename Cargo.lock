@@ -3158,7 +3158,6 @@ dependencies = [
 name = "rmiobot-config"
 version = "0.1.0"
 dependencies = [
- "dotenvy",
  "figment",
  "serde",
  "tempfile",

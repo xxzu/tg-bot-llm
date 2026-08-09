@@ -27,7 +27,13 @@ pub struct ToolExecutionContext {
     pub reply_to_user_id: Option<i64>,
     pub history: Option<Arc<dyn crate::HistoryProvider>>,
     pub moderation: Option<Arc<dyn ModerationRuntime>>,
+    pub stickers: Option<Arc<dyn StickerRuntime>>,
     pub config: AgentToolsConfig,
+}
+
+#[async_trait]
+pub trait StickerRuntime: Send + Sync {
+    async fn send(&self, chat_id: i64, query: &str) -> Result<String, String>;
 }
 
 #[async_trait]
@@ -53,12 +59,13 @@ pub trait ModerationRuntime: Send + Sync {
 
 /// 根据配置构建启用的工具规格列表。
 pub fn build_tool_specs(cfg: &AgentToolsConfig) -> Vec<ToolSpec> {
-    build_tool_specs_with_runtime(cfg, false)
+    build_tool_specs_with_runtime(cfg, false, false)
 }
 
 pub fn build_tool_specs_with_runtime(
     cfg: &AgentToolsConfig,
     moderation_enabled: bool,
+    sticker_enabled: bool,
 ) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec::new("ping", "健康检查，返回 pong"),
@@ -165,6 +172,20 @@ pub fn build_tool_specs_with_runtime(
                     "reason": { "type": "string" }
                 },
                 "required": ["action"]
+            }),
+        ));
+    }
+
+    if sticker_enabled {
+        specs.push(ToolSpec::with_parameters(
+            "send_sticker",
+            "从当前聊天已经见过的表情包中选择并发送。适合用表情自然回应时调用；不要连续发送。query 填情绪、含义或 emoji。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "例如：开心、无语、赞、😂" }
+                },
+                "required": ["query"]
             }),
         ));
     }
@@ -1121,6 +1142,13 @@ fn build_executor_with_policy(
                         .insert(dedupe_key, result.clone());
                     Ok(result)
                 }
+                "send_sticker" => {
+                    let query = parse_string_arg(&args, "query")?;
+                    let Some(runtime) = context.stickers else {
+                        return Err("表情包发送 runtime 未接入".to_string());
+                    };
+                    runtime.send(context.chat_id, &query).await
+                }
                 other => Ok(format!("未知工具 `{other}`，已忽略。")),
             }
         })
@@ -1208,6 +1236,15 @@ mod tests {
     use wiremock::matchers::{body_string_contains, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    struct RecordingSticker;
+
+    #[async_trait]
+    impl StickerRuntime for RecordingSticker {
+        async fn send(&self, chat_id: i64, query: &str) -> Result<String, String> {
+            Ok(format!("sent chat_id={chat_id} query={query}"))
+        }
+    }
+
     #[test]
     fn truncate_collapses_whitespace() {
         let out = truncate_fetch_body("a   b\n\nc", 100);
@@ -1248,13 +1285,28 @@ mod tests {
         assert!(!names.contains(&"websearch"));
         assert!(!names.contains(&"search_group_history"));
 
-        let runtime_specs = build_tool_specs_with_runtime(&cfg, true);
+        let runtime_specs = build_tool_specs_with_runtime(&cfg, true, true);
         assert!(runtime_specs
             .iter()
             .any(|spec| spec.name == "resolve_group_member"));
         assert!(runtime_specs
             .iter()
             .any(|spec| spec.name == "telegram_moderate"));
+        assert!(runtime_specs.iter().any(|spec| spec.name == "send_sticker"));
+    }
+
+    #[tokio::test]
+    async fn sticker_tool_uses_injected_chat_scope() {
+        let context = ToolExecutionContext {
+            chat_id: -100,
+            stickers: Some(Arc::new(RecordingSticker)),
+            ..ToolExecutionContext::default()
+        };
+        let exec = build_executor_with_context(reqwest::Client::new(), context);
+        let output = exec("send_sticker".into(), r#"{"query":"开心"}"#.into())
+            .await
+            .expect("send sticker");
+        assert_eq!(output, "sent chat_id=-100 query=开心");
     }
 
     #[tokio::test]

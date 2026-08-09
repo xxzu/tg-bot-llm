@@ -4,7 +4,7 @@
 **对照源**：
 
 - [kmua-bot v2](https://github.com/krau/kmua-bot/tree/v2)
-- `/root/tg_bot/gemini_tg_bot`（`chat_pipeline`、贝叶斯 spam 等行为 ground truth）
+- `../gemini_tg_bot`（`chat_pipeline`、贝叶斯 spam 等行为 ground truth）
 
 ---
 
@@ -45,7 +45,7 @@
 | pre_gate | bayes + 群开关 | `pre_gate` + 群 `bayes_enabled` | ✅ |
 | spam 处置 | `handle_bayes_spam` | `bin/spam.rs` + `decide_spam_enforcement` | ✅ 子集 |
 | trigger | `classify_trigger` | 同 | ✅ |
-| dispatch | LLM invoker | `OpenAiClient` | ✅ 单轮 |
+| dispatch | LLM invoker | `LlmRuntime` / `LlmInvoker` | ✅ 统一抽象 |
 | present | multi + delay | `present_plan` + `send_pipeline_reply` | ✅ 非流式 edit |
 | follow-up judge | fail-open | `FailOpenJudge` | ✅ |
 | simple_reply | AI 关 + explicit | `process_with_group_flags` | ✅ |
@@ -91,7 +91,7 @@ cargo test  -p rmiobot-ml --features candle-judge    # 8 passed
 | 能力 | 状态 | 实现要点 | 测试 |
 |------|------|----------|------|
 | **bot_guard** | ✅ MVP+ | `ChatMemberUpdated` 监听 + pending/whitelist 表 + 宽限计时 + 启动 rearm；`/allowbot` `/unallowbot` `/listbots`；`/config` 加管控开关 | storage/pipeline/bin 多测 |
-| **流式回复** | ✅ MVP+ | `OpenAiClient::chat_stream` 真 SSE（`bytes_stream` 增量 + `SseDecoder` 纯解码器）；dispatcher streaming 优先、失败回退非流式；present 增量 edit + 群 multi 回退 | SSE 解码/流式 7 测 |
+| **流式回复** | ✅ MVP+ | `LlmInvoker` 内部 routed transport 真 SSE（`bytes_stream` 增量 + `SseDecoder` 纯解码器）；调用方不感知模型；present 增量 edit + 群 multi 回退 | SSE 解码/流式测试 |
 | **Agent 工具循环** | ✅ MVP+ | `run_tool_loop` 多轮；真实工具 `webfetch`(reqwest) + `telegram_moderate` + `ping`，`websearch`/`search_group_history` 占位；按配置注册 | tools/loop 多测（wiremock） |
 | **candle judge** | ✅ 骨架 | feature `candle-judge`；模型文件探测；`spawn_blocking`+超时+fail-open；默认缺模型回退 Heuristic/FailOpen | 默认 6 / 特性 8 测 |
 

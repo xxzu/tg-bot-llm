@@ -8,7 +8,7 @@ Type=simple
 User=rmiobot
 Group=rmiobot
 WorkingDirectory=/opt/rmiobot
-EnvironmentFile=/etc/rmiobot/rmiobot.env
+EnvironmentFile=/opt/rmiobot/config/secrets.env
 Environment=RUST_LOG=info,rmiobot=info
 ExecStart=/opt/rmiobot/bin/rmiobot
 Restart=on-failure

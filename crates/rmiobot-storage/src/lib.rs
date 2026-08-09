@@ -5,6 +5,7 @@ mod bot_guard;
 mod conversation;
 mod group_config;
 mod legacy_migration;
+mod media_learning;
 mod message_cache;
 mod moderation_records;
 mod pool;
@@ -22,6 +23,7 @@ pub use group_config::{GroupSettings, GroupSettingsRepo};
 pub use legacy_migration::{
     backup_sqlite, migrate_bayes, migrate_group_admin, LegacyMigrationReport,
 };
+pub use media_learning::{LearnedSticker, MediaLearningStore};
 pub use message_cache::{CachedMessage, KnownGroupMember, MessageCacheStore};
 pub use moderation_records::{ActiveBan, IgnoredUser, ModerationRecordsRepo, ViolationStats};
 pub use pool::{connect_all, connect_bayes, connect_main, StoragePools};

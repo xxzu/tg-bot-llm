@@ -1,4 +1,5 @@
-use crate::{LlmError, ProviderUnavailable};
+use crate::client::LlmError;
+use crate::ProviderUnavailable;
 use rmiobot_config::AgentConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,6 +123,7 @@ impl ModelHealthRegistry {
             LlmError::Timeout => ModelHealthStatus::Timeout,
             LlmError::Unauthorized | LlmError::NotConfigured(_) => ModelHealthStatus::Unavailable,
             LlmError::Http { .. }
+            | LlmError::Unavailable(_)
             | LlmError::Parse(_)
             | LlmError::ToolAfterExecution(_)
             | LlmError::StreamInterrupted { .. } => ModelHealthStatus::Unavailable,
@@ -164,7 +166,7 @@ mod tests {
             provider: String::new(),
             upstream_id: String::new(),
             label: String::new(),
-            capabilities: vec!["chat".into()],
+            vision: false,
         });
         let registry = ModelHealthRegistry::new(&agent);
         assert_eq!(registry.claim_due(&["model".into()]).await, vec!["model"]);

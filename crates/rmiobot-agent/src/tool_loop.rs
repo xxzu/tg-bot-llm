@@ -165,7 +165,7 @@ fn build_tools_payload(tools: &[ToolSpec]) -> Vec<Value> {
 
 fn tool_call_limit(tool_name: &str) -> u32 {
     match tool_name {
-        "weather" | "newssearch" => 1,
+        "weather" | "newssearch" | "send_sticker" => 1,
         "websearch" => 2,
         _ => u32::MAX,
     }
@@ -173,6 +173,28 @@ fn tool_call_limit(tool_name: &str) -> u32 {
 
 fn limited_tool_output(tool_name: &str, limit: u32) -> String {
     format!("本轮 {tool_name} 已达到 {limit} 次调用上限。请根据已有工具结果回答，不要继续搜索。")
+}
+
+/// 只读工具失败不会产生外部副作用，可以把错误作为 tool result 交还模型，
+/// 让模型改用已有结果、换来源或向用户准确说明失败原因。
+fn is_read_only_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "ping"
+            | "current_time"
+            | "webfetch"
+            | "newssearch"
+            | "websearch"
+            | "weather"
+            | "search_group_history"
+            | "resolve_group_member"
+    )
+}
+
+fn failed_tool_output(tool_name: &str, error: &str) -> String {
+    format!(
+        "工具 {tool_name} 执行失败：{error}。请不要编造结果；可根据已有工具结果回答、改用其他只读来源，或向用户简要说明失败原因。"
+    )
 }
 
 /// 一条历史消息（user / assistant 交替），用于多轮上下文注入。
@@ -270,6 +292,17 @@ pub async fn run_tool_loop(
 
     for round_i in 0..total_rounds {
         let finalization_round = round_i == tool_rounds;
+        if finalization_round {
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(
+                    "工具调用阶段已结束。禁止继续输出或请求任何工具调用；请仅根据已有工具结果直接给出最终中文答复。"
+                        .into(),
+                ),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        }
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -383,20 +416,30 @@ pub async fn run_tool_loop(
                 let execution = executor(tool_name.clone(), tc.function.arguments.clone()).await;
                 match &execution {
                     Ok(output) => info!(
+                        model = %req.model,
                         %tool_name,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         output_chars = output.chars().count(),
                         "Agent 工具执行成功"
                     ),
                     Err(error) => warn!(
+                        model = %req.model,
                         %tool_name,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         %error,
                         "Agent 工具执行失败"
                     ),
                 }
-                let out = execution.map_err(ToolLoopError::Tool)?;
-                tool_executed = true;
+                let out = match execution {
+                    Ok(output) => {
+                        tool_executed = true;
+                        output
+                    }
+                    Err(error) if is_read_only_tool(&tool_name) => {
+                        failed_tool_output(&tool_name, &error)
+                    }
+                    Err(error) => return Err(ToolLoopError::Tool(error)),
+                };
                 messages.push(ChatMessage {
                     role: "tool".into(),
                     content: Some(out),
@@ -634,7 +677,7 @@ fn looks_like_legacy_tool_prefix(content: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    ["<tool_use>", "<tool_calls:"]
+    ["<tool_use>", "<tool_call>", "<tool_calls:"]
         .iter()
         .any(|marker| marker.starts_with(trimmed) || trimmed.starts_with(marker))
         || trimmed.starts_with("<tool_call:")
@@ -842,6 +885,17 @@ pub async fn run_tool_loop_stream(
 
     for round in 0..total_rounds {
         let finalization_round = round == tool_rounds;
+        if finalization_round {
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(
+                    "工具调用阶段已结束。禁止继续输出或请求任何工具调用；请仅根据已有工具结果直接给出最终中文答复。"
+                        .into(),
+                ),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        }
         let mut body = serde_json::json!({
             "model": req.model,
             "messages": messages,
@@ -939,23 +993,33 @@ pub async fn run_tool_loop_stream(
                     executor(tool_name.clone(), tool_call.function.arguments.clone()).await;
                 match &execution {
                     Ok(output) => info!(
+                        model = %req.model,
                         %tool_name,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         output_chars = output.chars().count(),
                         "Agent 工具执行成功"
                     ),
                     Err(error) => warn!(
+                        model = %req.model,
                         %tool_name,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         %error,
                         "Agent 工具执行失败"
                     ),
                 }
-                let output = execution.map_err(ToolLoopError::Tool)?;
+                let output = match execution {
+                    Ok(output) => {
+                        tool_executed = true;
+                        output
+                    }
+                    Err(error) if is_read_only_tool(&tool_name) => {
+                        failed_tool_output(&tool_name, &error)
+                    }
+                    Err(error) => return Err(ToolLoopError::Tool(error)),
+                };
                 if supports_direct_tool_fallback(&tool_name) && !output.trim().is_empty() {
                     safe_tool_output = Some(output.clone());
                 }
-                tool_executed = true;
                 messages.push(ChatMessage {
                     role: "tool".into(),
                     content: Some(output),
@@ -994,9 +1058,15 @@ pub async fn run_tool_loop_stream(
 /// 兼容部分本地/免费模型把工具调用输出为文本 XML 的情况：
 /// `<tool_use>{"name":"...","arguments":{...}}</tool_use>`。
 fn parse_legacy_tool_use(content: &str) -> Option<(String, String)> {
-    if let Some(start) = content.find("<tool_use>") {
-        let start = start + "<tool_use>".len();
-        let end = content[start..].find("</tool_use>")? + start;
+    for (open, close) in [
+        ("<tool_use>", "</tool_use>"),
+        ("<tool_call>", "</tool_call>"),
+    ] {
+        let Some(tag_start) = content.find(open) else {
+            continue;
+        };
+        let start = tag_start + open.len();
+        let end = content[start..].find(close)? + start;
         let value: Value = serde_json::from_str(content[start..end].trim()).ok()?;
         let name = value.get("name")?.as_str()?.trim();
         if name.is_empty() {
@@ -1240,6 +1310,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_plain_tool_call_xml_content() {
+        let parsed = parse_legacy_tool_use(
+            r#"<tool_call>{"name":"websearch","arguments":{"query":"天气"}}</tool_call>"#,
+        )
+        .expect("plain legacy tool call");
+        assert_eq!(parsed.0, "websearch");
+        assert_eq!(parsed.1, r#"{"query":"天气"}"#);
+    }
+
+    #[test]
     fn parses_openrouter_dynamic_tool_call_tags() {
         let parsed = parse_legacy_tool_use(
             "<tool_calls:6124c78e>\n\
@@ -1292,6 +1372,52 @@ mod tests {
             .await
             .expect("legacy loop");
         assert_eq!(result, "现在是北京时间。");
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_failure_is_returned_to_model_for_final_answer() {
+        let server = MockServer::start().await;
+        let tool_call = serde_json::json!([{
+            "id": "call_fetch",
+            "type": "function",
+            "function": { "name": "webfetch", "arguments": "{\"url\":\"https://example.com\"}" }
+        }]);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(sequence(vec![
+                serde_json::json!({
+                    "choices": [{"message": {"content": null, "tool_calls": tool_call}}]
+                }),
+                serde_json::json!({
+                    "choices": [{"message": {"content": "网页读取超时，我暂时无法核实该链接。"}}]
+                }),
+            ]))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let url = format!("{}/chat/completions", server.uri());
+        let executor: ToolExecutor = Box::new(|name, _| {
+            Box::pin(async move {
+                assert_eq!(name, "webfetch");
+                Err("域名解析超时".into())
+            })
+        });
+        let req = ToolLoopRequest {
+            url: &url,
+            api_key: "k",
+            model: "m",
+            system_prompt: "sys",
+            history: &[],
+            user_message: "看看这个链接",
+            tools: &demo_moderation_tools(),
+            max_rounds: 1,
+            timeout_sec: 5,
+        };
+
+        let result = run_tool_loop(&reqwest::Client::new(), &req, &executor)
+            .await
+            .expect("read-only failure should not abort the loop");
+        assert_eq!(result, "网页读取超时，我暂时无法核实该链接。");
     }
 
     #[test]
@@ -1663,6 +1789,57 @@ mod tests {
         )
         .await
         .expect("legacy stream tool reply");
+
+        assert_eq!(result, "已完成");
+        assert_eq!(rx.recv().await.as_deref(), Some("已完成"));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn streamed_plain_tool_call_xml_is_not_forwarded() {
+        let server = MockServer::start().await;
+        let first = complete_sse(&[
+            serde_json::json!({"content": "<tool_"}),
+            serde_json::json!({"content": "call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>"}),
+        ]);
+        let second = complete_sse(&[serde_json::json!({"content": "已完成"})]);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(template_sequence(vec![
+                stream_template(first),
+                stream_template(second),
+            ]))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let url = format!("{}/chat/completions", server.uri());
+        let executor: ToolExecutor = Box::new(|name, _| {
+            Box::pin(async move {
+                assert_eq!(name, "ping");
+                Ok("pong".into())
+            })
+        });
+        let request = ToolLoopRequest {
+            url: &url,
+            api_key: "k",
+            model: "m",
+            system_prompt: "sys",
+            history: &[],
+            user_message: "ping",
+            tools: &demo_moderation_tools(),
+            max_rounds: 2,
+            timeout_sec: 5,
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let result = run_tool_loop_stream(
+            &reqwest::Client::new(),
+            &request,
+            &executor,
+            tx,
+            ToolStreamTimeouts::default(),
+        )
+        .await
+        .expect("plain XML tool call should be handled internally");
 
         assert_eq!(result, "已完成");
         assert_eq!(rx.recv().await.as_deref(), Some("已完成"));

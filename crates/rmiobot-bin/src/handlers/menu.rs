@@ -404,17 +404,13 @@ async fn show_models(
 
     let models = available_models(&state.config.agent);
     let model_ids: Vec<_> = models.iter().map(|(id, _)| id.clone()).collect();
-    let due = state
-        .agent_client
-        .model_health()
-        .claim_due(&model_ids)
-        .await;
+    let due = state.llm.claim_models_due_for_probe(&model_ids).await;
     if !due.is_empty() {
         let bot = bot.clone();
         let state = state.clone();
         tokio::spawn(async move {
             for model_id in due {
-                state.agent_client.probe_model(&model_id).await;
+                state.llm.probe_model(&model_id).await;
             }
             if let Err(error) = render_model_menu(&bot, chat_id, message_id, &state).await {
                 warn!(?error, chat_id = chat_id.0, "模型健康探测后刷新菜单失败");
@@ -432,11 +428,7 @@ async fn render_model_menu(
 ) -> ResponseResult<()> {
     let models = available_models(&state.config.agent);
     let model_ids: Vec<_> = models.iter().map(|(id, _)| id.clone()).collect();
-    let health = state
-        .agent_client
-        .model_health()
-        .snapshots(&model_ids)
-        .await;
+    let health = state.llm.model_health_snapshots(&model_ids).await;
     let current = state
         .sessions
         .selected_model(chat_id.0)
@@ -1051,13 +1043,8 @@ async fn tools_status(chat_id: ChatId, state: &AppState) -> String {
 
 fn media_status(state: &AppState) -> String {
     let agent = &state.config.agent;
-    let vision_ready = !agent.vision_model.trim().is_empty()
-        || agent.models.iter().any(|model| {
-            model
-                .capabilities
-                .iter()
-                .any(|capability| capability == "vision")
-        });
+    let vision_ready =
+        !agent.vision_model.trim().is_empty() || agent.models.iter().any(|model| model.vision);
     let transcription_configured = !agent.transcription_model.trim().is_empty();
     format!(
         "🖼 图片与语音\n\n\
@@ -1230,14 +1217,14 @@ mod tests {
                 provider: String::new(),
                 upstream_id: String::new(),
                 label: "Model A".into(),
-                capabilities: vec![],
+                vision: false,
             },
             rmiobot_config::AgentModelConfig {
                 id: "model-b".into(),
                 provider: String::new(),
                 upstream_id: String::new(),
                 label: String::new(),
-                capabilities: vec![],
+                vision: false,
             },
         ];
 

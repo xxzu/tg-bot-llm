@@ -63,6 +63,7 @@ async fn config_panel(db_chat_id: i64, state: &AppState) -> (String, InlineKeybo
     let text = format!(
         "⚙️ 群功能配置\n\
         AI 回复：{}\n\
+        回复其他机器人：{}（每段最多 10 轮）\n\
         贝叶斯广告：{}\n\
         机器人管控：{}\n\
         AI 群管工具：{}\n\
@@ -71,6 +72,7 @@ async fn config_panel(db_chat_id: i64, state: &AppState) -> (String, InlineKeybo
         网络检索：{}\n\
         点击下方按钮切换。",
         on_off(settings.ai_reply),
+        on_off(settings.reply_to_bots_enabled),
         on_off(settings.bayes_enabled),
         on_off(settings.bot_guard_enabled),
         effective_status(
@@ -96,6 +98,13 @@ async fn config_panel(db_chat_id: i64, state: &AppState) -> (String, InlineKeybo
                 format!("cfg:bayes:{db_chat_id}"),
             ),
         ],
+        vec![InlineKeyboardButton::callback(
+            format!(
+                "回复其他机器人 {}",
+                toggle_label(settings.reply_to_bots_enabled)
+            ),
+            format!("cfg:reply_bots:{db_chat_id}"),
+        )],
         vec![InlineKeyboardButton::callback(
             format!("机器人管控 {}", toggle_label(settings.bot_guard_enabled)),
             format!("cfg:bot_guard:{db_chat_id}"),
@@ -206,8 +215,37 @@ pub async fn handle_callback(bot: Bot, q: CallbackQuery, state: AppState) -> Res
                 return Ok(());
             }
         };
+        if !settings.ai_reply {
+            state.bot_conversations.clear_chat(chat_id);
+        }
         bot.answer_callback_query(q.id)
             .text(format!("AI 回复已{}", on_off(settings.ai_reply)))
+            .await?;
+        if let Some(msg) = q.message {
+            edit_config_panel(&bot, msg.chat().id, msg.id(), chat_id, &state).await?;
+        }
+    } else if let Some(rest) = data.strip_prefix("cfg:reply_bots:") {
+        let chat_id: i64 = rest.parse().unwrap_or(0);
+        if chat_id != callback_chat.id.0 {
+            bot.answer_callback_query(q.id).text("无效配置目标").await?;
+            return Ok(());
+        }
+        let settings = match state.groups.toggle_reply_to_bots(chat_id).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn!(?error, "toggle reply_to_bots failed");
+                bot.answer_callback_query(q.id).text("保存失败").await?;
+                return Ok(());
+            }
+        };
+        if !settings.reply_to_bots_enabled {
+            state.bot_conversations.clear_chat(chat_id);
+        }
+        bot.answer_callback_query(q.id)
+            .text(format!(
+                "回复其他机器人已{}",
+                on_off(settings.reply_to_bots_enabled)
+            ))
             .await?;
         if let Some(msg) = q.message {
             edit_config_panel(&bot, msg.chat().id, msg.id(), chat_id, &state).await?;
@@ -430,6 +468,7 @@ mod tests {
     #[test]
     fn config_callback_filter_accepts_only_cfg_namespace() {
         assert!(is_config_data(Some("cfg:ai_reply:-100")));
+        assert!(is_config_data(Some("cfg:reply_bots:-100")));
         assert!(!is_config_data(Some("menu:main")));
         assert!(!is_config_data(Some("plugin:action")));
         assert!(!is_config_data(None));

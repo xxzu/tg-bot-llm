@@ -1,7 +1,7 @@
 //! OpenAI 兼容 SSE 流式解析（对标 gemini `utils/stream_reply.py` 的 token 流消费）。
 //!
 //! 解码器为纯函数 + 状态机，不依赖 Telegram / 网络，便于单测；
-//! [`OpenAiClient::chat_stream`] 在其上用 `reqwest::bytes_stream` 做真增量消费。
+//! routed LLM transport 在其上用 `reqwest::bytes_stream` 做真增量消费。
 
 use crate::client::{
     apply_provider_auth, parse_retry_after, LlmChatRequest, LlmError, OpenAiClient, RoutedLlmError,
@@ -117,100 +117,6 @@ impl SseDecoder {
 }
 
 impl OpenAiClient {
-    /// 真 SSE token 流式补全。每个增量 token 通过 `tx` 发送；返回拼接后的完整文本。
-    ///
-    /// 若 provider 不支持流或返回非 SSE（解析不出任何 token），则返回 [`LlmError::Parse`]，
-    /// 调用方应回退到非流式 [`OpenAiClient::chat`]。
-    pub async fn chat_stream(
-        &self,
-        req: LlmChatRequest,
-        tx: mpsc::Sender<String>,
-    ) -> Result<String, LlmError> {
-        let (_name, prov) = self.resolve_provider()?;
-        let url = format!("{}/chat/completions", prov.url.trim_end_matches('/'));
-        let body = serde_json::json!({
-            "model": req.model_id,
-            "messages": req.build_messages(),
-            "stream": true,
-            "max_tokens": self.max_output_tokens(),
-        });
-
-        let fut = apply_provider_auth(self.http_client().post(&url), &prov.api_key)
-            .json(&body)
-            .send();
-        let response = tokio::time::timeout(Duration::from_secs(req.timeout_sec.max(1)), fut)
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::Timeout
-                } else {
-                    LlmError::Parse(e.to_string())
-                }
-            })?;
-
-        let status = response.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(LlmError::Unauthorized);
-        }
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(LlmError::Http {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let mut decoder = SseDecoder::new();
-        let mut full = String::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) if full.is_empty() => return Err(LlmError::Parse(error.to_string())),
-                Err(error) => {
-                    return Err(LlmError::StreamInterrupted {
-                        partial_output: full,
-                        reason: error.to_string(),
-                    });
-                }
-            };
-            for token in decoder.feed(&chunk) {
-                full.push_str(&token);
-                let _ = tx.send(token).await;
-            }
-            if decoder.is_done() {
-                break;
-            }
-        }
-        for token in decoder.finish() {
-            full.push_str(&token);
-            let _ = tx.send(token).await;
-        }
-
-        let trimmed = full.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(LlmError::Parse("流式响应为空".into()));
-        }
-        Ok(trimmed)
-    }
-
-    /// Routed streaming equivalent of [`OpenAiClient::chat_stream`].
-    ///
-    /// It pins the entire response to one concrete target and updates the shared Provider health
-    /// state. Callers may try another target only when this returns before any token was emitted;
-    /// `StreamInterrupted` always carries partial output and must not be replayed elsewhere.
-    pub async fn chat_stream_target(
-        &self,
-        target: &ModelTarget,
-        req: LlmChatRequest,
-        tx: mpsc::Sender<String>,
-    ) -> Result<String, RoutedLlmError> {
-        let timeout = Duration::from_secs(req.timeout_sec.max(1));
-        self.chat_stream_target_with_timeouts(target, req, tx, timeout, timeout)
-            .await
-    }
-
     /// Routed streaming with independent first-token and token-idle deadlines.
     pub async fn chat_stream_target_with_timeouts(
         &self,
@@ -494,18 +400,24 @@ mod tests {
             .await;
 
         let client = OpenAiClient::new(test_agent(&server.uri()));
+        let target = client
+            .provider_router()
+            .resolve_model("gpt-4o-mini")
+            .expect("target");
         let (tx, mut rx) = mpsc::channel(16);
         let handle = tokio::spawn(async move {
             client
-                .chat_stream(
+                .chat_stream_target_with_timeouts(
+                    &target,
                     LlmChatRequest {
-                        model_id: "gpt-4o-mini".into(),
                         system_prompt: "sys".into(),
                         user_message: "hi".into(),
                         timeout_sec: 5,
                         ..Default::default()
                     },
                     tx,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
                 )
                 .await
         });
@@ -529,21 +441,24 @@ mod tests {
             .await;
 
         let client = OpenAiClient::new(test_agent(&server.uri()));
+        let target = client.provider_router().resolve_model("m").expect("target");
         let (tx, _rx) = mpsc::channel(4);
         let err = client
-            .chat_stream(
+            .chat_stream_target_with_timeouts(
+                &target,
                 LlmChatRequest {
-                    model_id: "m".into(),
                     system_prompt: "s".into(),
                     user_message: "u".into(),
                     timeout_sec: 5,
                     ..Default::default()
                 },
                 tx,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, LlmError::Parse(_)));
+        assert!(matches!(err, RoutedLlmError::Llm(LlmError::Parse(_))));
     }
 
     #[tokio::test]
@@ -568,25 +483,26 @@ mod tests {
             provider: "default".into(),
             upstream_id: "upstream-stream".into(),
             label: "stream".into(),
-            capabilities: vec!["chat".into(), "stream".into()],
+            vision: false,
         }];
         let client = OpenAiClient::new(agent);
         let target = client
             .provider_router()
-            .resolve_model("logical-stream", &["chat", "stream"])
+            .resolve_model("logical-stream")
             .expect("target");
         let (tx, mut rx) = mpsc::channel(4);
         let result = client
-            .chat_stream_target(
+            .chat_stream_target_with_timeouts(
                 &target,
                 LlmChatRequest {
-                    model_id: "ignored".into(),
                     system_prompt: "sys".into(),
                     user_message: "hi".into(),
                     timeout_sec: 5,
                     ..Default::default()
                 },
                 tx,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
             )
             .await
             .expect("routed stream");
@@ -613,16 +529,16 @@ mod tests {
             provider: "default".into(),
             upstream_id: "upstream-stream".into(),
             label: "stream".into(),
-            capabilities: vec!["chat".into(), "stream".into()],
+            vision: false,
         }];
         let client = OpenAiClient::new(agent);
         let target = client
             .provider_router()
-            .resolve_model("logical-stream", &["chat", "stream"])
+            .resolve_model("logical-stream")
             .expect("target");
         let (tx, _rx) = mpsc::channel(4);
         let error = client
-            .chat_stream_target(
+            .chat_stream_target_with_timeouts(
                 &target,
                 LlmChatRequest {
                     system_prompt: "sys".into(),
@@ -631,6 +547,8 @@ mod tests {
                     ..Default::default()
                 },
                 tx,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
             )
             .await
             .expect_err("missing DONE must fail");

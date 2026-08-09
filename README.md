@@ -42,7 +42,7 @@ mkdir -p data
 
 | 项 | 说明 |
 |----|------|
-| `token` / `RMIOBOT__TOKEN` | BotFather 颁发的 Bot Token（必填） |
+| `[telegram].token` / `RMIOBOT__TELEGRAM__TOKEN` | BotFather 颁发的唯一 Bot Token（必填；生产建议使用 `env:TELEGRAM_BOT_TOKEN`） |
 | `[agent.backend]` / `[[agent.providers]]` | 默认 Provider 与可选备用 Provider；至少一个有效 |
 | `database_url` | 主库，默认 `sqlite://data/rmiobot.db?mode=rwc` |
 | `bayes_database_url` | 贝叶斯库，默认 `sqlite://data/bayes_spam.db?mode=rwc` |
@@ -59,7 +59,7 @@ mkdir -p data
 ### 3. 启动
 
 ```bash
-export RMIOBOT__TOKEN="你的 token"
+export RMIOBOT__TELEGRAM__TOKEN="你的 token"
 export RUST_LOG=info,rmiobot=debug
 cargo run -p rmiobot-bin --release
 ```
@@ -78,7 +78,7 @@ cargo run -p rmiobot-bin --release
 | 新机器人入群 | bot_guard 宽限期后自动禁言（非管理员、非白名单） |
 | 群 AI 关闭 + explicit 唤醒 | `simple_reply` 关键词兜底 |
 | 续聊（窗口内） | follow-up + judge（FailOpen / Heuristic / candle） |
-| 流式回复 | 私聊 SSE 增量 edit；群默认 `\n\n` 多段 + 随机 delay |
+| 流式回复 | 私聊/群聊 SSE 增量 edit；长回答自动拆分为多条 Telegram 消息 |
 | 高频群消息 | 群级 throttle 降级（不影响 spam 检测） |
 | LLM 失败 | explicit → simple_reply；否则中文错误提示 |
 | spam 命中 | 删帖 + 警告；满 `ban_threshold` 踢/封 |

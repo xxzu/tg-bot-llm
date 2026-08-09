@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rmiobot_agent::{build_dispatcher_with_runtime_client, OpenAiClient};
+use rmiobot_agent::LlmRuntime;
 use rmiobot_config::AppConfig;
 use rmiobot_ml::build_follow_up_judge;
 use rmiobot_pipeline::ChatPipeline;
@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
             .get(index + 1)
             .ok_or_else(|| anyhow::anyhow!("--resolve-username 后必须提供 @username"))?;
         let bot_token = config
-            .effective_token()
+            .telegram_token()
             .map_err(|error| anyhow::anyhow!(error))?;
         match agent_runtime::resolve_username_diagnostic(&config.agent.tools, bot_token, username)
             .await
@@ -100,12 +100,13 @@ async fn main() -> Result<()> {
 
     let conversations = ConversationStore::new(pools.main.clone());
     let message_cache = MessageCacheStore::new(pools.main.clone());
+    let media_learning = rmiobot_storage::MediaLearningStore::new(pools.main.clone());
     let sessions = SessionSettingsRepo::new(pools.main.clone());
     let rag = rag::RagRuntime::build(config.as_ref(), pools.main.clone())
         .await
         .context("RAG 运行时初始化失败")?;
     let bot_token = config
-        .effective_token()
+        .telegram_token()
         .map_err(|error| anyhow::anyhow!(error))?;
     let bot = Bot::new(bot_token);
     let history_provider = Arc::new(history::StorageHistory::new(
@@ -126,31 +127,34 @@ async fn main() -> Result<()> {
         .await
         .map_err(anyhow::Error::msg)?,
     );
+    let sticker_runtime = Arc::new(agent_runtime::TelegramStickerRuntime::new(
+        bot.clone(),
+        media_learning.clone(),
+    ));
     let model_selector = Arc::new(history::StorageModelSelector::new(
         sessions.clone(),
         groups.clone(),
     ));
-    let agent_client = OpenAiClient::new(config.agent.clone());
-    let dispatcher = build_dispatcher_with_runtime_client(
-        agent_client.clone(),
-        config.agent.clone(),
+    let llm = LlmRuntime::new(config.agent.clone(), model_selector);
+    let invoker = llm.build_chat_invoker(
         config.performance.clone(),
         history_provider,
-        model_selector,
         moderation_runtime,
+        sticker_runtime,
     );
     let judge = build_follow_up_judge(&config.ml);
     let pipeline = Arc::new(ChatPipeline::with_bayes_detector(
         config.as_ref(),
-        dispatcher,
+        invoker,
         judge,
         bayes.detector(),
     ));
 
     let state = AppState {
         config: Arc::clone(&config),
-        agent_client,
+        llm,
         pipeline,
+        bot_conversations: Arc::new(rmiobot_pipeline::BotConversationStore::new()),
         groups,
         bayes,
         warnings,
@@ -158,6 +162,7 @@ async fn main() -> Result<()> {
         bot_guard: bot_guard.clone(),
         conversations,
         message_cache,
+        media_learning,
         rag,
         sessions,
         throttle: Arc::new(throttle::ChatThrottle::new()),
