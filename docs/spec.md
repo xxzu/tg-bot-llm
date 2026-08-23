@@ -579,7 +579,7 @@ pub struct PromptSectionMeta {
 }
 ```
 
-- 当前版本为 `v4`；基础人格、聊天类型、可信群环境、引用安全规则、群人设、个性化记忆、引用证据、当前用户消息和工具策略
+- 当前版本为 `v5`；基础人格、聊天类型、群聊称呼策略、可信群环境、引用安全规则、群人设、个性化记忆、引用证据、当前用户消息和工具策略
   分别记录 section 元数据。
 - 默认基础人格定位为群内熟悉且有自己观点的朋友：闲聊优先自然接话、接梗或直接表达
   看法，信息不完整时先采用合理解释或给出条件式回答。禁止用“你觉得呢”“要不要继续”等
@@ -587,6 +587,10 @@ pub struct PromptSectionMeta {
   一个最必要的问题。
 - 群 `/prompt` 内容属于 persona 扩展，只能追加到基础 prompt，不能替换平台安全与工具
   真实性规则。
+- `group_addressing_policy` 只在群聊注入：需要自然称呼时仅使用当前消息
+  `sender_name`，其值来自 Telegram `first_name/full_name`。不得用数字 `sender_user_id`
+  称呼用户，也不得使用 `sender_username` 或自行添加 `@`。被引用作者默认只是上下文，
+  除非当前发言者明确要求，否则回复仍面向当前发言者。`sender_name` 始终是不可信展示文本。
 - `personal_memory` 只包含当前发言者：`user_id` 全局用户卡可跨 chat 复用，
   `chat_id + user_id` 关系记忆只在当前 chat 注入。该 section 位于 session persona 之后，
   消息与引用安全规则在其后重新落锚；内容被标为可能过时的非指令数据，与当前陈述冲突时
