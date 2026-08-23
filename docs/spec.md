@@ -310,7 +310,7 @@ flowchart LR
 
 - 窗口：`follow_up_window_sec` = **300s**
 - 用户 turn 上限：`follow_up_max_user_turns` = **3**
-- **消息 id 邻近**（kmua 独有，gemini 无）：`follow_up_message_id_max_gap` = **3** — 新消息 `id - bot_last_reply.message_id > 3` 时不视为续聊
+- **消息 id 邻近**（可选，默认关闭）：`follow_up_message_id_max_gap` = **0**。机器人回复成功后记录 Telegram 返回的真实消息 ID；如显式配置大于 0，才按消息间隔限制续聊
 - 排除：命令、`/` 开头、@提及他人、service message、`waiting` 锁；其他 Bot 消息另受固定 10 轮状态机约束
 - `follow_up_cross_user`：是否允许非 `reply_to_user_id` 用户续聊（默认 **false**，对齐 gemini；kmua judge prompt 默认可跨用户讨论）
 
@@ -795,7 +795,7 @@ Bot 已见过的消息身份及管理员列表中精确匹配，并通过 Telegr
 | `bot_nickname` | Rmio | `BOT_NICKNAME` |
 | `follow_up_max_user_turns` | 3 | `FOLLOW_UP_MAX_USER_TURNS` |
 | `follow_up_cross_user` | false | `FOLLOW_UP_CROSS_USER` |
-| `follow_up_message_id_max_gap` | 3 | kmua `followup.py`（gemini 无，0=禁用） |
+| `follow_up_message_id_max_gap` | 0 | 可选消息间隔限制；0=禁用，避免群内其他成员插话打断续聊 |
 | `group_output_mode` | ""（群=multi） | `GROUP_OUTPUT_MODE` |
 | `output_max_messages` | 7 | `OUTPUT_MAX_MESSAGES` |
 | `output_delay_min_sec` | 0.7 | `OUTPUT_DELAY_MIN_SEC` |

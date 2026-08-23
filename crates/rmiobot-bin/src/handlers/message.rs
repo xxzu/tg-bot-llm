@@ -167,7 +167,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         .await
         {
             Ok(reply) => {
-                send_pipeline_reply(
+                let delivery = send_pipeline_reply(
                     &bot,
                     msg.chat.id,
                     Some(msg.clone()),
@@ -177,6 +177,11 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     &state.config.performance,
                 )
                 .await?;
+                if let Some(message_id) = delivery.last_message_id {
+                    state
+                        .pipeline
+                        .record_delivered_reply(chat_id, user_id, &reply, message_id, &text);
+                }
                 if let Some(turn) = media_bot_turn {
                     turn.complete();
                 }
@@ -191,7 +196,11 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     .await;
                 let _ = state
                     .conversations
-                    .append_assistant(chat_id, &reply, msg.id.0 + 1)
+                    .append_assistant(
+                        chat_id,
+                        &reply,
+                        delivery.last_message_id.unwrap_or(msg.id.0 + 1),
+                    )
                     .await;
                 if state.config.personal_memory.enabled
                     && !from_bot
@@ -511,14 +520,16 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         task.abort();
         let _ = task.await;
     }
-    let live_stream_sent = match stream_task {
-        Some(task) => task.await.unwrap_or(false),
-        None => false,
+    let live_delivery = match stream_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Default::default(),
     };
 
     if outcome.handled {
         if let Some(reply) = outcome.response_text {
-            if !live_stream_sent {
+            let delivery = if live_delivery.sent {
+                live_delivery
+            } else {
                 send_pipeline_reply(
                     &bot,
                     msg.chat.id,
@@ -528,7 +539,12 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     outcome.delivery_mode,
                     &state.config.performance,
                 )
-                .await?;
+                .await?
+            };
+            if let Some(message_id) = delivery.last_message_id {
+                state
+                    .pipeline
+                    .record_delivered_reply(chat_id, user_id, &reply, message_id, &text);
             }
             if let Some(turn) = bot_turn.take() {
                 turn.complete();
@@ -542,7 +558,11 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                 .await;
             let _ = state
                 .conversations
-                .append_assistant(chat_id, &reply, msg.id.0 + 1)
+                .append_assistant(
+                    chat_id,
+                    &reply,
+                    delivery.last_message_id.unwrap_or(msg.id.0 + 1),
+                )
                 .await;
             if state.config.performance.short_term_memory_rounds > 0 {
                 // 短期记忆只注入 rounds * 2 条；DB 多保留一倍，便于过滤坏记录后补足。

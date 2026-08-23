@@ -5,6 +5,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rmiobot_config::PerformanceConfig;
 use rmiobot_core::BotLastReply;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowUpRejectionReason {
+    NoPreviousReply,
+    WindowExpired,
+    DifferentUser,
+    MessageGapTooLarge,
+    MaxTurnsReached,
+}
+
 #[derive(Debug, Default)]
 pub struct FollowUpStore {
     inner: Mutex<FollowUpInner>,
@@ -120,23 +129,35 @@ impl FollowUpStore {
         perf: &PerformanceConfig,
         now_unix: i64,
     ) -> bool {
+        self.follow_up_rejection_reason(chat_id, user_id, message_id, perf, now_unix)
+            .is_none()
+    }
+
+    pub fn follow_up_rejection_reason(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        message_id: i32,
+        perf: &PerformanceConfig,
+        now_unix: i64,
+    ) -> Option<FollowUpRejectionReason> {
         let guard = self.lock_inner();
         let Some(last) = guard.last_by_chat.get(&chat_id) else {
-            return false;
+            return Some(FollowUpRejectionReason::NoPreviousReply);
         };
 
         if now_unix - last.timestamp > perf.follow_up_window_sec as i64 {
-            return false;
+            return Some(FollowUpRejectionReason::WindowExpired);
         }
 
         if !perf.follow_up_cross_user && last.reply_to_user_id != user_id {
-            return false;
+            return Some(FollowUpRejectionReason::DifferentUser);
         }
 
         if perf.follow_up_message_id_max_gap > 0 {
             let gap = message_id - last.message_id;
             if gap > perf.follow_up_message_id_max_gap as i32 {
-                return false;
+                return Some(FollowUpRejectionReason::MessageGapTooLarge);
             }
         }
 
@@ -145,7 +166,11 @@ impl FollowUpStore {
             .get(&(chat_id, user_id))
             .copied()
             .unwrap_or(0);
-        turns < perf.follow_up_max_user_turns
+        if turns >= perf.follow_up_max_user_turns {
+            return Some(FollowUpRejectionReason::MaxTurnsReached);
+        }
+
+        None
     }
 }
 
@@ -194,8 +219,19 @@ mod tests {
         let now = FollowUpStore::now_unix();
         store.record_bot_reply_with_timestamp(200, 10, "reply", 100, now);
 
-        assert!(!store.is_follow_up_eligible(200, 10, 105, &perf(), now));
-        assert!(store.is_follow_up_eligible(200, 10, 103, &perf(), now));
+        let mut performance = perf();
+        performance.follow_up_message_id_max_gap = 3;
+        assert!(!store.is_follow_up_eligible(200, 10, 105, &performance, now));
+        assert!(store.is_follow_up_eligible(200, 10, 103, &performance, now));
+    }
+
+    #[test]
+    fn follow_up_message_id_gap_is_disabled_by_default() {
+        let store = FollowUpStore::new();
+        let now = FollowUpStore::now_unix();
+        store.record_bot_reply_with_timestamp(200, 10, "reply", 100, now);
+
+        assert!(store.is_follow_up_eligible(200, 10, 500, &perf(), now));
     }
 
     #[test]

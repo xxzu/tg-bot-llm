@@ -935,7 +935,7 @@ fn default_follow_up_max_turns() -> u32 {
 }
 
 fn default_message_id_gap() -> u32 {
-    3
+    0
 }
 
 fn default_small_model_timeout() -> u64 {

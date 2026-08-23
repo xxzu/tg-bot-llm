@@ -15,6 +15,21 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
 use tracing::{info, warn};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    pub sent: bool,
+    pub last_message_id: Option<i32>,
+}
+
+impl DeliveryReceipt {
+    fn from_message(message: &Message) -> Self {
+        Self {
+            sent: true,
+            last_message_id: Some(message.id.0),
+        }
+    }
+}
+
 fn typing_interval(configured: f64) -> Duration {
     Duration::from_secs_f64(configured.clamp(1.0, 4.5))
 }
@@ -278,14 +293,13 @@ pub async fn send_pipeline_reply(
     chat_type: ChatType,
     delivery_mode: ReplyDeliveryMode,
     perf: &PerformanceConfig,
-) -> ResponseResult<()> {
+) -> ResponseResult<DeliveryReceipt> {
     if reply.trim().is_empty() {
-        return Ok(());
+        return Ok(DeliveryReceipt::default());
     }
 
     if delivery_mode == ReplyDeliveryMode::Stream {
-        send_stream_reply(bot, chat_id, reply_to, reply, perf).await?;
-        return Ok(());
+        return send_stream_reply(bot, chat_id, reply_to, reply, perf).await;
     }
 
     let mut rng = StdRng::seed_from_u64(0);
@@ -315,14 +329,15 @@ pub async fn send_pipeline_reply(
     let plan = present_plan(&ctx, reply, ReplyDeliveryMode::MultiSegment, perf, &mut rng);
 
     if plan.segments.is_empty() {
-        return Ok(());
+        return Ok(DeliveryReceipt::default());
     }
 
     if plan.segments.len() == 1 || plan.delays.is_empty() {
-        send_one(bot, chat_id, reply_to, &plan.segments[0]).await?;
-        return Ok(());
+        let message = send_one(bot, chat_id, reply_to, &plan.segments[0]).await?;
+        return Ok(DeliveryReceipt::from_message(&message));
     }
 
+    let mut receipt = DeliveryReceipt::default();
     for (i, segment) in plan.segments.iter().enumerate() {
         if i > 0 {
             let delay = plan.delays.get(i).copied().unwrap_or(0.0);
@@ -330,9 +345,10 @@ pub async fn send_pipeline_reply(
                 sleep(Duration::from_secs_f64(delay.min(10.0))).await;
             }
         }
-        send_one(bot, chat_id, None, segment).await?;
+        let message = send_one(bot, chat_id, None, segment).await?;
+        receipt = DeliveryReceipt::from_message(&message);
     }
-    Ok(())
+    Ok(receipt)
 }
 
 /// 消费 Provider 的真实增量 token，并按 Telegram 限频要求节流编辑。
@@ -343,7 +359,7 @@ pub async fn send_live_stream(
     reply_to: Option<Message>,
     mut rx: mpsc::Receiver<String>,
     perf: &PerformanceConfig,
-) -> bool {
+) -> DeliveryReceipt {
     let started = Instant::now();
     let mut content = String::new();
     let mut placeholder: Option<Message> = None;
@@ -389,7 +405,7 @@ pub async fn send_live_stream(
                 }
                 Err(error) => {
                     warn!(?error, chat_id = chat_id.0, "发送首个流式消息失败");
-                    return false;
+                    return DeliveryReceipt::default();
                 }
             }
             continue;
@@ -426,11 +442,12 @@ pub async fn send_live_stream(
     }
 
     let Some(message) = placeholder else {
-        return false;
+        return DeliveryReceipt::default();
     };
+    let mut receipt = DeliveryReceipt::from_message(&message);
     let final_content = ensure_telegram_text(&content);
     if final_content.is_empty() {
-        return true;
+        return receipt;
     }
     let chunks = split_for_stream(&final_content, perf.stream_split_threshold);
     if let Some(first) = chunks.first() {
@@ -442,13 +459,19 @@ pub async fn send_live_stream(
         }
     }
     for part in chunks.iter().skip(1) {
-        if bot
+        match bot
             .send_message(chat_id, markdown_to_telegram_html(part))
             .parse_mode(ParseMode::Html)
             .await
-            .is_err()
         {
-            return false;
+            Ok(message) => receipt = DeliveryReceipt::from_message(&message),
+            Err(error) => {
+                warn!(?error, chat_id = chat_id.0, "发送后续流式消息失败");
+                return DeliveryReceipt {
+                    sent: false,
+                    ..receipt
+                };
+            }
         }
     }
     info!(
@@ -461,7 +484,7 @@ pub async fn send_live_stream(
         messages = chunks.len(),
         "Telegram 真流式回复完成"
     );
-    true
+    receipt
 }
 
 async fn send_one(
@@ -469,18 +492,21 @@ async fn send_one(
     chat_id: ChatId,
     reply_to: Option<Message>,
     text: &str,
-) -> ResponseResult<()> {
+) -> ResponseResult<Message> {
     if let Some(msg) = reply_to {
-        bot.send_message(chat_id, markdown_to_telegram_html(text))
+        let sent = bot
+            .send_message(chat_id, markdown_to_telegram_html(text))
             .parse_mode(ParseMode::Html)
             .reply_to(msg.id)
             .await?;
+        Ok(sent)
     } else {
-        bot.send_message(chat_id, markdown_to_telegram_html(text))
+        let sent = bot
+            .send_message(chat_id, markdown_to_telegram_html(text))
             .parse_mode(ParseMode::Html)
             .await?;
+        Ok(sent)
     }
-    Ok(())
 }
 
 /// 流式占位 + edit 节流（对标 gemini `stream_to_telegram_message`）。
@@ -490,10 +516,10 @@ async fn send_stream_reply(
     reply_to: Option<Message>,
     full_text: &str,
     perf: &PerformanceConfig,
-) -> ResponseResult<()> {
+) -> ResponseResult<DeliveryReceipt> {
     let content = ensure_telegram_text(full_text);
     if content.is_empty() {
-        return Ok(());
+        return Ok(DeliveryReceipt::default());
     }
 
     let placeholder = if let Some(msg) = reply_to {
@@ -510,6 +536,7 @@ async fn send_stream_reply(
         .parse_mode(ParseMode::Html)
         .await?;
 
+    let mut receipt = DeliveryReceipt::from_message(&placeholder);
     if needs_finalize_split(&content, threshold) {
         let chunks = split_for_stream(&content, threshold);
         if let Some(first) = chunks.first() {
@@ -519,14 +546,16 @@ async fn send_stream_reply(
         }
         for part in chunks.iter().skip(1) {
             sleep(Duration::from_millis(300)).await;
-            bot.send_message(chat_id, markdown_to_telegram_html(part))
+            let message = bot
+                .send_message(chat_id, markdown_to_telegram_html(part))
                 .parse_mode(ParseMode::Html)
                 .await?;
+            receipt = DeliveryReceipt::from_message(&message);
         }
     } else {
         simulate_stream_edits(bot, chat_id, placeholder.id, &content, perf).await?;
     }
-    Ok(())
+    Ok(receipt)
 }
 
 async fn simulate_stream_edits(

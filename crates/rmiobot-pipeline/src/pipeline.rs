@@ -14,7 +14,7 @@ use tracing::{debug, info};
 use crate::dispatch::LlmInvoker;
 use crate::follow_up::FollowUpStore;
 use crate::pre_gate::{pre_gate, PreGateDeps, PreGateMessageOpts};
-use crate::present::{present_plan, record_present_side_effects};
+use crate::present::present_plan;
 use crate::simple_reply::match_simple_reply_with_rng;
 use crate::trigger::{classify_trigger, is_explicit_wake};
 
@@ -121,6 +121,23 @@ impl ChatPipeline {
         Arc::clone(&self.store)
     }
 
+    pub fn record_delivered_reply(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        response_text: &str,
+        message_id: i32,
+        original_user_message: &str,
+    ) {
+        self.store.record_bot_reply(
+            chat_id,
+            user_id,
+            response_text,
+            message_id,
+            original_user_message,
+        );
+    }
+
     pub fn pre_gate_deps(&self) -> &PreGateDeps {
         &self.pre_gate
     }
@@ -177,6 +194,20 @@ impl ChatPipeline {
         ctx.is_follow_up = kind == TriggerKind::FollowUp;
 
         if kind == TriggerKind::None {
+            let reason = self.store.follow_up_rejection_reason(
+                ctx.chat_id,
+                ctx.user_id,
+                ctx.message_id,
+                &self.perf,
+                FollowUpStore::now_unix(),
+            );
+            debug!(
+                chat_id = ctx.chat_id,
+                user_id = ctx.user_id,
+                message_id = ctx.message_id,
+                ?reason,
+                "group message did not trigger pipeline"
+            );
             return PipelineOutcome {
                 handled: false,
                 response_text: None,
@@ -262,8 +293,6 @@ impl ChatPipeline {
             &self.perf,
             &mut rng,
         );
-
-        record_present_side_effects(&self.store, &ctx, &dispatch.full_output, ctx.message_id + 1);
 
         info!(
             chat_id = ctx.chat_id,

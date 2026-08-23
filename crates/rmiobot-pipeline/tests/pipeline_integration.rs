@@ -138,7 +138,7 @@ async fn full_flow_ai_disabled_keyword_fallback() {
 }
 
 #[tokio::test]
-async fn full_flow_output_segmentation_recorded() {
+async fn full_flow_records_follow_up_only_after_delivery() {
     let cfg = test_config();
     let store = Arc::new(FollowUpStore::new());
     let pipeline = ChatPipeline::with_store(
@@ -169,5 +169,12 @@ async fn full_flow_output_segmentation_recorded() {
 
     let outcome = pipeline.process(ctx).await;
     assert!(outcome.handled);
+    assert_eq!(store.get_last_bot_reply_text(400), "");
+
+    let reply = outcome.response_text.expect("pipeline reply");
+    pipeline.record_delivered_reply(400, 1, &reply, 27, "hi");
     assert_eq!(store.get_last_bot_reply_text(400), "a\n\nb\n\nc");
+    let recorded = store.get_chat_last_reply(400).expect("delivered reply");
+    assert_eq!(recorded.message_id, 27);
+    assert_eq!(recorded.original_user_message, "hi");
 }

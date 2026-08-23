@@ -185,7 +185,7 @@ bot_nickname = "Rmio"
 follow_up_window_sec = 300
 follow_up_max_user_turns = 3
 follow_up_cross_user = false
-follow_up_message_id_max_gap = 3   # kmua: message.id - bot_reply.id > 3 则非续聊；0=禁用
+follow_up_message_id_max_gap = 0   # 0=禁用；群聊中不因其他成员插话而打断同用户续聊
 follow_up_llm_judge = true
 small_model_timeout_sec = 6
 # 群聊多段输出（\n\n 分段 + 随机 delay，群默认 multi）
