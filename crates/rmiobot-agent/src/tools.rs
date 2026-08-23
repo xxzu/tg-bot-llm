@@ -33,6 +33,10 @@ pub struct ToolExecutionContext {
 
 #[async_trait]
 pub trait StickerRuntime: Send + Sync {
+    async fn is_available(&self, _chat_id: i64) -> bool {
+        true
+    }
+
     async fn send(&self, chat_id: i64, query: &str) -> Result<String, String>;
 }
 

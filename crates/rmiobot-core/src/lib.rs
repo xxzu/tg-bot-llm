@@ -9,6 +9,6 @@ pub use error::{AgentError, LlmError, MlError, PipelineError};
 pub use judge::{FailOpenJudge, FollowUpJudge, FollowUpJudgeInput, JudgeSource, RelevanceVerdict};
 pub use plugin::{AgentTool, Plugin, PluginContext, ToolContext};
 pub use types::{
-    BotLastReply, ChatType, DispatchResult, IncomingChatContext, PipelineOutcome,
-    ReplyDeliveryMode, TriggerDecision, TriggerKind,
+    AdminState, BotLastReply, ChatType, DispatchResult, IncomingChatContext, PipelineOutcome,
+    ReplyDeliveryMode, TriggerDecision, TriggerKind, TrustedChatContext,
 };

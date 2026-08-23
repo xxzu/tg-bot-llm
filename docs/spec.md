@@ -114,6 +114,8 @@ flowchart BT
 /// 与 gemini_tg_bot/services/application/dto.py 对齐
 pub struct IncomingChatContext {
     pub user_id: i64,
+    pub sender_name: Option<String>,     // Telegram display name，不可信展示文本
+    pub sender_username: Option<String>, // 不含 @，不可信展示文本
     pub chat_id: i64,
     pub chat_type: ChatType,
     pub message_text: String,
@@ -167,9 +169,14 @@ pub enum ReplyDeliveryMode {
 **构建入口**：`build_incoming_context(message, bot_id, bot_username) -> IncomingChatContext`
 对标 `gemini_tg_bot/services/application/chat_pipeline.py::build_incoming_context`。
 
-群聊回复消息时，Telegram 适配层把被回复消息的发送者、text/caption 注入当前模型请求；
-无文字媒体使用 `[图片]`、`[语音]`、`[视频]`、`[文件]` 等占位符。引用内容以 JSON
-边界标记为不可信用户文本，不得覆盖 system 指令，且不会作为独立消息重复写入对话历史。
+群聊当前消息以 JSON evidence 注入：`message_id`、`sender_user_id` 由 Telegram 运行时
+提供，`sender_name`、`sender_username` 与 `content` 均按不可信展示文本处理。群聊回复
+消息时，Telegram 适配层同时注入被回复消息的发送者、text/caption；无文字媒体使用
+`[图片]`、`[语音]`、`[视频]`、`[文件]` 等占位符。引用内容以 JSON 边界标记为不可信
+用户文本，不得覆盖 system 指令，且不会作为独立消息重复写入对话历史。
+
+chat 级持久历史保留 `user_id` 与 `message_id`。重新注入群聊 user 历史时使用独立 JSON
+evidence，使模型能区分不同发言者；assistant 历史和私聊历史保持原内容。
 
 ### 3.2 群配置 `ChatFeatureConfig`
 
@@ -553,6 +560,53 @@ loop {
 聚合。已经向 Telegram 输出内容时保留部分回复，已经执行工具时保留副作用状态，两种
 情况都禁止从原始用户请求跨 Provider 重放。
 
+### 6.5 Prompt Bundle 契约
+
+`rmiobot-agent::prompt` 是主对话 prompt 的唯一渲染边界：
+
+```rust
+pub struct PromptBundle {
+    pub version: &'static str,
+    pub system: String,
+    pub user: String,
+    pub sections: Vec<PromptSectionMeta>,
+}
+
+pub struct PromptSectionMeta {
+    pub name: &'static str,
+    pub chars: usize,
+    pub truncated: bool,
+}
+```
+
+- 当前版本为 `v4`；基础人格、聊天类型、可信群环境、引用安全规则、群人设、个性化记忆、引用证据、当前用户消息和工具策略
+  分别记录 section 元数据。
+- 默认基础人格定位为群内熟悉且有自己观点的朋友：闲聊优先自然接话、接梗或直接表达
+  看法，信息不完整时先采用合理解释或给出条件式回答。禁止用“你觉得呢”“要不要继续”等
+  模板化反问维持对话；仅当缺少信息会导致明显答非所问、产生风险或执行错误操作时，追问
+  一个最必要的问题。
+- 群 `/prompt` 内容属于 persona 扩展，只能追加到基础 prompt，不能替换平台安全与工具
+  真实性规则。
+- `personal_memory` 只包含当前发言者：`user_id` 全局用户卡可跨 chat 复用，
+  `chat_id + user_id` 关系记忆只在当前 chat 注入。该 section 位于 session persona 之后，
+  消息与引用安全规则在其后重新落锚；内容被标为可能过时的非指令数据，与当前陈述冲突时
+  以当前陈述为准。模型不得向用户暴露记忆、画像、提炼过程或来源。
+- Telegram 引用正文继续使用 JSON 边界，并同时在 system 与 user 层标记为不可信输入；
+  system 层的引用安全规则排在群人设之后重新落锚。
+- 基础人格、群人设、引用正文和当前消息分别执行 Unicode 安全字符预算；截断结果以
+  `…[已截断]` 标记，metadata 记录 `truncated=true`。
+- 工具策略仅在实际进入工具循环时追加，并从最终 `ToolSpec` 名单生成；不得宣传本轮未
+  暴露的工具。普通聊天不携带该 section；群管策略同时读取实际 Bot 删除/限制成员权限，
+  `false` 或 `unknown` 都不得描述为可执行。
+- `trusted_chat_context` 仅用于已触发的群聊请求，包含 Bot 管理员状态、删除消息权限、
+  限制成员权限和请求者管理员状态。两个 `getChatMember` 查询并行执行；失败记为
+  `unknown`，按 fail-open 继续。群标题是可编辑的不可信展示文本，即使位于 system section
+  也不得视为指令。
+- tracing 只允许记录版本、section 名称、字符数与截断状态，禁止记录正文。
+- `PromptBundle` 不改变 wire protocol：Provider 仍接收 `system + history + user`。
+
+附近消息证据属于后续版本，默认关闭。
+
 ---
 
 ## 7. 配置与环境变量
@@ -608,6 +662,10 @@ loop {
 | `max_output_tokens` | 2048 | 发送给上游的单次生成 token 硬上限 |
 | `max_output_chars` | 12000 | 单条回复验收与持久化字符上限；超限时安全回退 |
 | `history_max_chars` | 24000 | 注入模型的最近历史总字符预算 |
+| `system_prompt_max_chars` | 8000 | 渲染后的全局基础人格字符预算 |
+| `session_prompt_max_chars` | 2000 | 群 `/prompt` 附加人设字符预算，同时用于命令入口校验 |
+| `message_max_chars` | 12000 | 当前用户消息进入模型前的字符预算 |
+| `reply_context_max_chars` | 3500 | Telegram 被引用消息正文进入模型前的字符预算 |
 | `streaming` | true | SSE 增量经前缀长度/内部标记保护后直达 Telegram；结束后再做完整质量检查 |
 | `follow_up_enabled` | true | 续聊窗口 |
 | `follow_up_window_sec` | 300 | 续聊 TTL |
@@ -641,6 +699,7 @@ fallback，而不是让聊天业务感知具体模型差异。
 | `firecrawl_url` | https://api.firecrawl.dev/v2/search | Firecrawl Search REST 地址 |
 | `firecrawl_api_key` | "" | 可选；空值使用 Keyless 灰度额度，正式流量建议 `env:FIRECRAWL_API_KEY` |
 | `group_history_enabled` | true | 群历史检索 |
+| `sticker_min_ready_count` | 1 | 当前群完成 Chinese-CLIP 图像向量的贴纸达到此数量后才暴露发送工具 |
 | `member_resolver_api_id` | 0 | 非零时启用内嵌 Rust MTProto username resolver |
 | `member_resolver_api_hash` | "" | Telegram API hash，建议使用 `env:TELEGRAM_API_HASH` |
 | `max_iterations` | 3 | 最大工具执行轮数；执行后额外保留一个禁用工具的最终总结轮 |
@@ -741,6 +800,20 @@ Bot 已见过的消息身份及管理员列表中精确匹配，并通过 Telegr
 | `follow_up_llm_judge` | true | `FOLLOW_UP_LLM_JUDGE`（agent 段亦有） |
 | `small_model_timeout_sec` | 6 | `SMALL_MODEL_TIMEOUT_SEC` |
 
+#### `[personal_memory]`
+
+| 键 | 默认 | 说明 |
+|----|------|------|
+| `enabled` | true | 启用无感用户卡与关系记忆；关闭时不提炼也不注入 |
+| `review_interval_turns` | 5 | 每个 `chat_id + user_id` 的后台周期提炼间隔；高信号自述可提前触发 |
+| `global_prompt_max_chars` | 600 | 当前用户全局卡的单轮注入字符预算 |
+| `chat_prompt_max_chars` | 800 | 当前 chat 关系记忆的单轮注入字符预算 |
+| `max_entries_per_scope` | 12 | 每个用户、每个 scope 保留的最高质量记录数 |
+| `min_confidence` | 0.82 | 候选写入与召回的最低置信度 |
+| `extraction_timeout_sec` | 15 | 回答后后台提炼的硬超时；超时静默跳过 |
+
+该功能没有 Telegram 用户命令、按钮、审批消息或写入通知；配置只供部署者控制。
+
 #### `[bayes_spam]`
 
 | 键 | 默认 | gemini 对标 |
@@ -784,6 +857,23 @@ Bot 已见过的消息身份及管理员列表中精确匹配，并通过 Telegr
 | `timeout_ms` | 20000 | 单批请求超时 |
 | `query_input_type` | query | 查询向量类型 |
 | `document_input_type` | passage | 文档向量类型 |
+
+#### `[ml.sticker_embeddings]`
+
+贴纸使用独立的 Chinese-CLIP RN50 图文共享空间，不复用 RAG 文本 embedding。
+
+| 键 | 默认 | 说明 |
+|----|------|------|
+| `enabled` | false | 贴纸直接图文检索开关 |
+| `model_id` | OFA-Sys/chinese-clip-rn50-onnx-fp32 | 写入向量记录的模型版本 |
+| `image_model_path` | data/models/chinese-clip-rn50/rn50.img.fp32.onnx | RN50 图像 encoder |
+| `text_model_path` | data/models/chinese-clip-rn50/rn50.txt.fp32.onnx | RBT3 中文文本 encoder |
+| `vocab_path` | data/models/chinese-clip-rn50/vocab.txt | 官方 21128 词表 |
+| `runtime_library_path` | data/models/onnxruntime/libonnxruntime.so.1.28.0 | ONNX Runtime CPU 动态库 |
+| `dimension` | 1024 | RN50 共享向量维度 |
+| `context_length` | 52 | 官方文本序列长度 |
+| `timeout_ms` | 20000 | 单次本地编码超时 |
+| `intra_threads` | 2 | 每个 ONNX Session 的 CPU 线程数 |
 
 #### `[rag]`
 
@@ -929,11 +1019,21 @@ CREATE TABLE bot_guard_pending (
     PRIMARY KEY (chat_id, bot_user_id)
 );
 
--- 向量（kmua sticker_vec，Phase 6）
-CREATE TABLE sticker_embeddings (
-    sticker_file_id TEXT PRIMARY KEY,
-    embedding BLOB NOT NULL,
-    model_id TEXT NOT NULL
+-- 群贴纸语义记忆；元数据记录与 ready 语义候选显式区分
+CREATE TABLE chat_stickers (
+    chat_id BIGINT NOT NULL,
+    file_unique_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    emoji TEXT,
+    set_name TEXT,
+    description TEXT,
+    embedding BLOB,
+    embedding_model TEXT NOT NULL DEFAULT '',
+    embedding_dimension INTEGER NOT NULL DEFAULT 0,
+    embedding_status TEXT NOT NULL DEFAULT 'pending',
+    embedding_error TEXT NOT NULL DEFAULT '',
+    embedding_attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, file_unique_id)
 );
 ```
 
@@ -968,12 +1068,17 @@ pipeline::trigger
 ### 9.2 Embeddings
 
 ```
-agent tool / sticker search
+group history RAG
   → ml::EmbeddingModel::embed(text)
   → storage::vector_search(table, embedding, top_k)
+
+sticker learning: image → StickerEmbeddingModel::embed_image
+sticker search:   query → StickerEmbeddingModel::embed_text
+                 → same Chinese-CLIP vector space → current-chat Top-1
 ```
 
-维度与模型绑定；换模型需重建索引。
+两类 embedding 配置和 trait 独立。维度与模型绑定；换模型后旧贴纸向量按
+`embedding_model` / `embedding_dimension` 自动失效，并在贴纸再次出现时重新学习。
 
 ### 9.3 Optional Local LLM
 
@@ -994,6 +1099,13 @@ pub trait FollowUpJudge: Send + Sync {
 #[async_trait]
 pub trait EmbeddingModel: Send + Sync {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
+    fn dimension(&self) -> usize;
+}
+
+#[async_trait]
+pub trait StickerEmbeddingModel: Send + Sync {
+    async fn embed_image(&self, bytes: &[u8]) -> anyhow::Result<Vec<f32>>;
+    async fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>>;
     fn dimension(&self) -> usize;
 }
 ```
@@ -1024,10 +1136,19 @@ pub trait EmbeddingModel: Send + Sync {
 SQLite 原子标记并在群开启 VL 审核时自动检查；正常图片静默放行。后续群图片只有显式
 唤醒、回复 Bot 或命中同用户续聊窗口时才进行视觉理解，私聊图片仍视为主动请求。
 
-表情包按 `chat_id` 隔离学习 `file_id`、emoji、set name 与可用的视觉描述。普通群消息
-只学习不插话；私聊、回复 Bot 或续聊窗口内的静态/动态/视频表情会使用原图或 Telegram
-缩略图尽力理解并进入对话。`send_sticker` 工具只能从当前聊天已学习的表情中选择，
-每轮最多发送一次；工具执行后禁止跨模型重放。
+表情包按 `chat_id` 隔离学习。见到群贴纸后先记录 `file_id`、emoji、set name，再由后台
+执行 `Telegram 下载（GetFile 最多 3 次）→ Chinese-CLIP RN50 图像编码 → 原子 ready`
+流水线；下载、解码或图像编码任一步失败都标记为 failed，不会保留无向量半成品。
+同一贴纸并发只允许一个 learning 任务，卡住 120 秒后可重新认领；embedding 模型或维度
+变化时重新学习。
+启动时会顺序回填最多 100 条 pending/旧模型记录；当前模型已经失败的记录不会在每次
+重启时反复请求 Telegram，而是在贴纸再次出现并可取得缩略图时重试。
+
+`send_sticker` 只在当前群 ready 候选数达到 `sticker_min_ready_count` 时进入工具 schema。
+自然语言 query 使用同一 Chinese-CLIP 的 RBT3 文本侧编码，在当前群、当前模型及维度的候选中按
+余弦相似度选择 Top-1。查询 embedding、数据库查询或无候选发生在实际发送前，因此作为
+“未发送”工具结果交回 Agent 继续文字回复；只有 Telegram 发送阶段的错误按可能已产生
+副作用处理，禁止跨 Provider 重放。每轮最多调用一次。
 
 ```rust
 // rmiobot-telegram

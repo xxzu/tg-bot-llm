@@ -5,8 +5,8 @@ mod model;
 pub use model::{
     AgentConfig, AgentModelConfig, AgentProviderConfig, AgentToolsConfig, AppConfig,
     BayesSpamConfig, BotGuardConfig, HealthConfig, MlConfig, MlEmbeddingsConfig,
-    MlFollowUpJudgeConfig, PerformanceConfig, ProviderRoutingConfig, RagConfig, RuntimeConfig,
-    TelegramConfig,
+    MlFollowUpJudgeConfig, MlStickerEmbeddingsConfig, PerformanceConfig, PersonalMemoryConfig,
+    ProviderRoutingConfig, RagConfig, RuntimeConfig, TelegramConfig,
 };
 
 use figment::{
@@ -52,6 +52,16 @@ impl AppConfig {
             }
             if self.agent.history_max_chars == 0 {
                 return Err("agent.history_max_chars 必须大于 0".into());
+            }
+            if self.agent.system_prompt_max_chars == 0
+                || self.agent.session_prompt_max_chars == 0
+                || self.agent.message_max_chars == 0
+                || self.agent.reply_context_max_chars == 0
+            {
+                return Err("agent 的 prompt 输入字符预算必须大于 0".into());
+            }
+            if self.agent.tools.sticker_min_ready_count == 0 {
+                return Err("agent.tools.sticker_min_ready_count 必须大于 0".into());
             }
             let backend_configured = provider_is_configured(&self.agent.backend);
             let has_provider =
@@ -240,6 +250,46 @@ impl AppConfig {
                 ));
             }
         }
+        if self.ml.sticker_embeddings.enabled {
+            let sticker = &self.ml.sticker_embeddings;
+            if sticker.model_id.trim().is_empty() {
+                return Err("ml.sticker_embeddings.model_id 不能为空".into());
+            }
+            if sticker.dimension == 0 || !sticker.dimension.is_multiple_of(8) {
+                return Err("ml.sticker_embeddings.dimension 必须是正的 8 的倍数".into());
+            }
+            if sticker.context_length < 3 {
+                return Err("ml.sticker_embeddings.context_length 必须至少为 3".into());
+            }
+            if sticker.timeout_ms == 0 || sticker.intra_threads == 0 {
+                return Err("ml.sticker_embeddings 的 timeout_ms/intra_threads 必须大于 0".into());
+            }
+            if [
+                &sticker.image_model_path,
+                &sticker.text_model_path,
+                &sticker.vocab_path,
+                &sticker.runtime_library_path,
+            ]
+            .iter()
+            .any(|path| path.trim().is_empty())
+            {
+                return Err("ml.sticker_embeddings 的模型与词表路径不能为空".into());
+            }
+        }
+        if self.personal_memory.enabled {
+            let memory = &self.personal_memory;
+            if memory.review_interval_turns == 0
+                || memory.global_prompt_max_chars == 0
+                || memory.chat_prompt_max_chars == 0
+                || memory.max_entries_per_scope == 0
+                || memory.extraction_timeout_sec == 0
+            {
+                return Err("personal_memory 的轮次、容量与超时配置必须大于 0".into());
+            }
+            if !(0.5..=1.0).contains(&memory.min_confidence) {
+                return Err("personal_memory.min_confidence 必须位于 0.5..=1.0".into());
+            }
+        }
         Ok(())
     }
 
@@ -381,6 +431,9 @@ mod tests {
         assert_eq!(cfg.performance.bot_nickname, "Rmio");
         assert_eq!(cfg.performance.follow_up_window_sec, 300);
         assert_eq!(cfg.performance.output_max_messages, 7);
+        assert!(cfg.agent.system_prompt.contains("像朋友一样接话、接梗"));
+        assert!(cfg.agent.system_prompt.contains("不要我继续"));
+        assert!(cfg.agent.system_prompt.contains("执行错误操作"));
         assert!(cfg.bayes_spam.enabled);
         assert!((cfg.bayes_spam.probability_threshold - 0.94).abs() < f64::EPSILON);
         assert!(cfg.bot_guard.enabled);
@@ -393,7 +446,20 @@ mod tests {
         );
         assert_eq!(cfg.ml.embeddings.dimension, 2048);
         assert!(!cfg.ml.embeddings.enabled);
+        assert_eq!(cfg.ml.sticker_embeddings.dimension, 1024);
+        assert!(!cfg.ml.sticker_embeddings.enabled);
         assert!(!cfg.rag.enabled);
+        assert!(cfg.personal_memory.enabled);
+        assert_eq!(cfg.personal_memory.review_interval_turns, 5);
+    }
+
+    #[test]
+    fn default_persona_prefers_natural_chat_over_reflexive_questions() {
+        let prompt = AgentConfig::default().system_prompt;
+        assert!(prompt.contains("像朋友一样接话、接梗"));
+        assert!(prompt.contains("你觉得呢"));
+        assert!(prompt.contains("表达完观点就自然收住"));
+        assert!(prompt.contains("执行错误操作"));
     }
 
     #[test]
@@ -404,6 +470,32 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.agent.enabled = false;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn prompt_input_budgets_must_be_positive() {
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.backend.api_key = "test-key".into();
+        cfg.agent.message_max_chars = 0;
+
+        assert!(cfg
+            .validate()
+            .expect_err("zero prompt budget must fail")
+            .contains("prompt 输入字符预算"));
+    }
+
+    #[test]
+    fn sticker_semantic_inventory_threshold_must_be_positive() {
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.backend.api_key = "test-key".into();
+        cfg.agent.tools.sticker_min_ready_count = 0;
+
+        assert!(cfg
+            .validate()
+            .expect_err("zero sticker threshold must fail")
+            .contains("sticker_min_ready_count"));
     }
 
     #[test]
@@ -426,6 +518,23 @@ mod tests {
         cfg.agent.backend.name = "openrouter".into();
         cfg.agent.backend.api_key = "embedding-test-key".into();
         cfg.validate().expect("RAG config");
+    }
+
+    #[test]
+    fn sticker_embeddings_validate_independently_from_rag() {
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.enabled = false;
+        cfg.ml.sticker_embeddings.enabled = true;
+        cfg.ml.sticker_embeddings.dimension = 0;
+        assert!(cfg
+            .validate()
+            .expect_err("zero sticker dimension must fail")
+            .contains("sticker_embeddings.dimension"));
+
+        cfg.ml.sticker_embeddings.dimension = 1024;
+        cfg.validate()
+            .expect("standalone sticker embeddings config");
     }
 
     #[test]

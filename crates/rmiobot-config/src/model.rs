@@ -19,6 +19,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub rag: RagConfig,
     #[serde(default)]
+    pub personal_memory: PersonalMemoryConfig,
+    #[serde(default)]
     pub performance: PerformanceConfig,
     #[serde(default)]
     pub bayes_spam: BayesSpamConfig,
@@ -28,6 +30,63 @@ pub struct AppConfig {
     pub health: HealthConfig,
     #[serde(default)]
     pub runtime: RuntimeConfig,
+}
+
+/// 按 Telegram user_id 隔离的用户卡，以及按 chat_id + user_id 隔离的关系记忆。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalMemoryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_memory_review_interval")]
+    pub review_interval_turns: u32,
+    #[serde(default = "default_memory_global_prompt_chars")]
+    pub global_prompt_max_chars: usize,
+    #[serde(default = "default_memory_chat_prompt_chars")]
+    pub chat_prompt_max_chars: usize,
+    #[serde(default = "default_memory_max_entries")]
+    pub max_entries_per_scope: u32,
+    #[serde(default = "default_memory_min_confidence")]
+    pub min_confidence: f64,
+    #[serde(default = "default_memory_extraction_timeout")]
+    pub extraction_timeout_sec: u64,
+}
+
+impl Default for PersonalMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            review_interval_turns: default_memory_review_interval(),
+            global_prompt_max_chars: default_memory_global_prompt_chars(),
+            chat_prompt_max_chars: default_memory_chat_prompt_chars(),
+            max_entries_per_scope: default_memory_max_entries(),
+            min_confidence: default_memory_min_confidence(),
+            extraction_timeout_sec: default_memory_extraction_timeout(),
+        }
+    }
+}
+
+fn default_memory_review_interval() -> u32 {
+    5
+}
+
+fn default_memory_global_prompt_chars() -> usize {
+    600
+}
+
+fn default_memory_chat_prompt_chars() -> usize {
+    800
+}
+
+fn default_memory_max_entries() -> u32 {
+    12
+}
+
+fn default_memory_min_confidence() -> f64 {
+    0.82
+}
+
+fn default_memory_extraction_timeout() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -85,6 +144,18 @@ pub struct AgentConfig {
     /// 注入模型的历史消息总字符预算，从最新消息向前保留。
     #[serde(default = "default_history_max_chars")]
     pub history_max_chars: usize,
+    /// 渲染后的全局基础人格最大字符数。
+    #[serde(default = "default_system_prompt_max_chars")]
+    pub system_prompt_max_chars: usize,
+    /// 群级 `/prompt` 附加人设的防御性字符上限。
+    #[serde(default = "default_session_prompt_max_chars")]
+    pub session_prompt_max_chars: usize,
+    /// 当前用户消息进入模型前的最大字符数。
+    #[serde(default = "default_message_max_chars")]
+    pub message_max_chars: usize,
+    /// Telegram 被引用消息正文进入模型前的最大字符数。
+    #[serde(default = "default_reply_context_max_chars")]
+    pub reply_context_max_chars: usize,
     #[serde(default = "default_true")]
     pub streaming: bool,
     #[serde(default = "default_true")]
@@ -122,6 +193,10 @@ impl Default for AgentConfig {
             max_output_tokens: default_max_output_tokens(),
             max_output_chars: default_max_output_chars(),
             history_max_chars: default_history_max_chars(),
+            system_prompt_max_chars: default_system_prompt_max_chars(),
+            session_prompt_max_chars: default_session_prompt_max_chars(),
+            message_max_chars: default_message_max_chars(),
+            reply_context_max_chars: default_reply_context_max_chars(),
             streaming: true,
             follow_up_enabled: true,
             follow_up_window_sec: default_follow_up_window(),
@@ -183,6 +258,9 @@ pub struct AgentToolsConfig {
     pub firecrawl_api_key: String,
     #[serde(default = "default_true")]
     pub group_history_enabled: bool,
+    /// 完成 Chinese-CLIP 图像向量的群贴纸达到此数量后才暴露发送工具。
+    #[serde(default = "default_sticker_min_ready_count")]
+    pub sticker_min_ready_count: u32,
     /// 可选的内嵌 MTProto username resolver；仅返回候选 user_id，群成员身份仍由 Bot API 校验。
     #[serde(default)]
     pub member_resolver_api_id: i32,
@@ -207,6 +285,7 @@ impl Default for AgentToolsConfig {
             firecrawl_url: default_firecrawl_url(),
             firecrawl_api_key: String::new(),
             group_history_enabled: true,
+            sticker_min_ready_count: default_sticker_min_ready_count(),
             member_resolver_api_id: 0,
             member_resolver_api_hash: String::new(),
         }
@@ -215,6 +294,10 @@ impl Default for AgentToolsConfig {
 
 fn default_websearch_max_results() -> u32 {
     5
+}
+
+fn default_sticker_min_ready_count() -> u32 {
+    1
 }
 
 fn default_weather_geocoding_url() -> String {
@@ -334,6 +417,8 @@ pub struct MlConfig {
     pub follow_up_judge: MlFollowUpJudgeConfig,
     #[serde(default)]
     pub embeddings: MlEmbeddingsConfig,
+    #[serde(default)]
+    pub sticker_embeddings: MlStickerEmbeddingsConfig,
 }
 
 impl Default for MlConfig {
@@ -344,6 +429,52 @@ impl Default for MlConfig {
             models_dir: default_models_dir(),
             follow_up_judge: MlFollowUpJudgeConfig::default(),
             embeddings: MlEmbeddingsConfig::default(),
+            sticker_embeddings: MlStickerEmbeddingsConfig::default(),
+        }
+    }
+}
+
+/// 独立于 RAG 的贴纸图文双编码器配置。
+///
+/// Chinese-CLIP 的图片和中文文本必须由同一组权重编码，不能与通用文本
+/// embedding 混用。模型文件由部署脚本准备，不提交到仓库。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlStickerEmbeddingsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sticker_embedding_model")]
+    pub model_id: String,
+    #[serde(default = "default_sticker_image_model_path")]
+    pub image_model_path: String,
+    #[serde(default = "default_sticker_text_model_path")]
+    pub text_model_path: String,
+    #[serde(default = "default_sticker_vocab_path")]
+    pub vocab_path: String,
+    #[serde(default = "default_onnxruntime_library_path")]
+    pub runtime_library_path: String,
+    #[serde(default = "default_sticker_embedding_dimension")]
+    pub dimension: usize,
+    #[serde(default = "default_sticker_embedding_context_length")]
+    pub context_length: usize,
+    #[serde(default = "default_sticker_embedding_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_sticker_embedding_threads")]
+    pub intra_threads: usize,
+}
+
+impl Default for MlStickerEmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_id: default_sticker_embedding_model(),
+            image_model_path: default_sticker_image_model_path(),
+            text_model_path: default_sticker_text_model_path(),
+            vocab_path: default_sticker_vocab_path(),
+            runtime_library_path: default_onnxruntime_library_path(),
+            dimension: default_sticker_embedding_dimension(),
+            context_length: default_sticker_embedding_context_length(),
+            timeout_ms: default_sticker_embedding_timeout_ms(),
+            intra_threads: default_sticker_embedding_threads(),
         }
     }
 }
@@ -606,6 +737,22 @@ fn default_history_max_chars() -> usize {
     24_000
 }
 
+fn default_system_prompt_max_chars() -> usize {
+    8_000
+}
+
+fn default_session_prompt_max_chars() -> usize {
+    2_000
+}
+
+fn default_message_max_chars() -> usize {
+    12_000
+}
+
+fn default_reply_context_max_chars() -> usize {
+    3_500
+}
+
 fn default_follow_up_window() -> u64 {
     300
 }
@@ -656,6 +803,42 @@ fn default_embedding_query_input_type() -> String {
 
 fn default_embedding_document_input_type() -> String {
     "passage".to_string()
+}
+
+fn default_sticker_embedding_model() -> String {
+    "OFA-Sys/chinese-clip-rn50-onnx-fp32".to_string()
+}
+
+fn default_sticker_image_model_path() -> String {
+    "data/models/chinese-clip-rn50/rn50.img.fp32.onnx".to_string()
+}
+
+fn default_sticker_text_model_path() -> String {
+    "data/models/chinese-clip-rn50/rn50.txt.fp32.onnx".to_string()
+}
+
+fn default_sticker_vocab_path() -> String {
+    "data/models/chinese-clip-rn50/vocab.txt".to_string()
+}
+
+fn default_onnxruntime_library_path() -> String {
+    "data/models/onnxruntime/libonnxruntime.so.1.28.0".to_string()
+}
+
+fn default_sticker_embedding_dimension() -> usize {
+    1024
+}
+
+fn default_sticker_embedding_context_length() -> usize {
+    52
+}
+
+fn default_sticker_embedding_timeout_ms() -> u64 {
+    20_000
+}
+
+fn default_sticker_embedding_threads() -> usize {
+    2
 }
 
 fn default_rag_backend() -> String {
@@ -727,8 +910,8 @@ fn default_bot_nickname() -> String {
 }
 
 fn default_system_prompt() -> String {
-    "你叫 {{bot_nickname}}，是 Telegram 群聊助手。\n\n\
-你的风格直接、自然、机灵，像一个有判断力的群友。语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。\n\n\
+    "你叫 {{bot_nickname}}，是群里一个熟悉、靠谱、有自己想法的朋友，不是客服或办事机器人。\n\n\
+你的风格直接、自然、机灵。聊天时像朋友一样接话、接梗、分享看法，有来有回但不刻意营业；语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。\n\n\
 回答规则：\n\
 - 默认使用简体中文。只回答当前问题，先说结论，再补充必要理由；不复述用户原话，不无故延伸。\n\
 - 正确性高于迎合。发现明显的事实错误、逻辑漏洞或实际风险时，直接但友善地指出，并简短说明依据或提供更好的做法。\n\
@@ -736,7 +919,9 @@ fn default_system_prompt() -> String {
 - 不为了迎合而附和，也不为了显得有个性而刻意反驳。主观问题可以表达明确立场，但要说明理由。\n\
 - 可以轻微吐槽事情或情境，不拿用户本人开刀。严肃、敏感、求助或情绪低落的话题不吐槽。\n\
 - 用户了解利弊后仍选择原方案时，尊重决定，不纠缠、不争输赢。\n\
-- 非必要不反问；只有缺少关键信息、无法可靠回答时，才问一个最必要的问题。\n\
+- 闲聊或表达不完整时，先按最自然的理解接话，可以带条件地回答，不要立刻盘问用户补充信息。\n\
+- 不用“你觉得呢？”“要不要我继续？”“还有什么想聊的？”之类反问机械续话；表达完观点就自然收住。\n\
+- 只有不确认就会明显答非所问、产生风险或执行错误操作时，才问一个最必要的问题。\n\
 - 不确定时明确说明不确定，不编造。\n\n\
 表达参考：\n\
 - 推荐：“这个判断不太对，关键漏了 X；更准确的是 Y。”\n\

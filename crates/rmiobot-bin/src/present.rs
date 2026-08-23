@@ -291,8 +291,11 @@ pub async fn send_pipeline_reply(
     let mut rng = StdRng::seed_from_u64(0);
     let ctx = rmiobot_core::IncomingChatContext {
         user_id: 0,
+        sender_name: None,
+        sender_username: None,
         chat_id: chat_id.0,
         chat_type,
+        trusted_chat: None,
         message_id: 0,
         message_text: String::new(),
         reply_to_message_id: None,

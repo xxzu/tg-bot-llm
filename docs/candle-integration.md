@@ -217,6 +217,18 @@ fail_open = true
 | BERT base Chinese | 768 | candle bert 示例 |
 | JinaBERT | 768 | 多语/中文友好 |
 
+上述模型只服务群历史 RAG。贴纸检索不再复用该配置，使用本地 ONNX
+`OFA-Sys/chinese-clip-rn50`：RN50 编码图片、RBT3 编码中文 query，输出同一
+1024 维空间。权重由 `scripts/export_chinese_clip_rn50.py` 从官方 checkpoint
+一次性导出到 `data/models/chinese-clip-rn50/`。
+
+部署前可执行 `target/release/rmiobot --check-sticker-embedding`；它会加载图像与
+文本 ONNX Session，并对一条中文查询执行 1024 维编码，不连接 Telegram 或数据库。
+模型准备示例：克隆官方 `OFA-Sys/Chinese-CLIP` 后，在一次性 Python venv 中安装
+CPU 版 `torch==2.5.1`、`torchvision==0.20.1`、`onnxruntime==1.28.0`、
+`huggingface_hub`、`onnx`、`six` 与 `timm`，随后运行
+`python scripts/export_chinese_clip_rn50.py --source <Chinese-CLIP> --output data/models/chinese-clip-rn50`。
+
 Pipeline 只依赖 `EmbeddingModel` trait。远程实现批量调用 OpenAI 兼容
 `/embeddings`，区分 `query` / `passage` 输入并进行 L2 归一化；后续 candle
 本地模型只需实现同一 trait。

@@ -470,8 +470,9 @@ async fn handle_prompt(bot: &Bot, msg: &Message, state: &AppState) -> ResponseRe
     } else {
         args
     };
-    if prompt.chars().count() > 2000 {
-        bot.send_message(msg.chat.id, "❌ 群人设不能超过 2000 字。")
+    let max_chars = state.config.agent.session_prompt_max_chars;
+    if prompt.chars().count() > max_chars {
+        bot.send_message(msg.chat.id, format!("❌ 群人设不能超过 {max_chars} 字。"))
             .await?;
         return Ok(());
     }

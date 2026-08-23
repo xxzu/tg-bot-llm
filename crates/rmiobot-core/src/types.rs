@@ -65,8 +65,17 @@ impl TriggerDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncomingChatContext {
     pub user_id: i64,
+    /// 当前消息发送者的 Telegram display name；属于不可信展示文本。
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    /// 当前消息发送者的 Telegram username（不含 @）；属于不可信展示文本。
+    #[serde(default)]
+    pub sender_username: Option<String>,
     pub chat_id: i64,
     pub chat_type: ChatType,
+    /// Telegram API 与本地运行时提供的可信群环境；查询失败时字段保持 unknown。
+    #[serde(default)]
+    pub trusted_chat: Option<TrustedChatContext>,
     pub message_id: i32,
     pub message_text: String,
     pub reply_to_message_id: Option<i32>,
@@ -86,6 +95,26 @@ pub struct IncomingChatContext {
     pub has_nickname_wake: bool,
     pub is_follow_up: bool,
     pub trigger_kind: TriggerKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminState {
+    #[default]
+    Unknown,
+    NonAdministrator,
+    Administrator,
+    Owner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrustedChatContext {
+    /// 群标题来自 Telegram，但仍是群成员可编辑的不可信展示文本。
+    pub title: Option<String>,
+    pub bot_admin_state: AdminState,
+    pub bot_can_delete_messages: Option<bool>,
+    pub bot_can_restrict_members: Option<bool>,
+    pub requester_admin_state: AdminState,
 }
 
 impl IncomingChatContext {

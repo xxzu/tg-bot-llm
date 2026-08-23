@@ -149,8 +149,11 @@ mod tests {
     fn context(bot_id: i64, text: &str, reply: bool, explicit: bool) -> IncomingChatContext {
         IncomingChatContext {
             user_id: bot_id,
+            sender_name: None,
+            sender_username: None,
             chat_id: -100,
             chat_type: ChatType::Supergroup,
+            trusted_chat: None,
             message_id: 1,
             message_text: text.into(),
             reply_to_message_id: reply.then_some(9),

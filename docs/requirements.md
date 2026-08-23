@@ -63,6 +63,7 @@
 | AI-11 | 群/私聊 system prompt 覆盖 | P2 | ✅ 群 `/prompt` |
 | AI-12 | 语音 STT/TTS | P3 | gemini 已有，Rust 后期 |
 | AI-13 | 群内其他 Bot 回复开关 + 每个对端固定 10 轮会话 | P1 | ✅ 非滑动窗口，耗尽后需新消息重新触发 |
+| AI-14 | 用户级无感长期记忆（全局用户卡 + chat 关系域、后台提炼、自动纠错） | P1 | ✅ 无用户侧命令或提示 |
 
 ---
 
@@ -122,7 +123,7 @@
 |----|------|--------|---------------|--------|
 | ML-01 | 续聊相关性 judge | ✅ 推荐 Q4 小模型 | small model chat | P0 |
 | ML-02 | 文本 embedding | ✅ BERT/JinaBERT | 关闭语义功能 | P2 |
-| ML-03 | 贴纸检索 | ✅ 当前聊天元数据/视觉描述检索；向量语义检索后续增强 | kmua sticker_vec 对标 | P3 |
+| ML-03 | 贴纸检索 | ✅ Chinese-CLIP RN50 直接图文向量；按群 Top-1，失败不冒充已发送 | 独立于 RAG embedding | P3 |
 | ML-04 | 本地主 LLM | ⚠️ 可选 ≤3B | 默认 API | P3 |
 | ML-05 | Whisper STT | ⚠️ candle-whisper 可能 | 外部 STT API | P3 |
 | ML-06 | 贝叶斯 spam | ❌ 不用 candle | 传统 NB / 规则 | P2 |

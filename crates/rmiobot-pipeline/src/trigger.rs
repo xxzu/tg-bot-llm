@@ -85,8 +85,11 @@ mod tests {
     fn sample_ctx() -> IncomingChatContext {
         IncomingChatContext {
             user_id: 1,
+            sender_name: None,
+            sender_username: None,
             chat_id: 100,
             chat_type: ChatType::Supergroup,
+            trusted_chat: None,
             message_id: 1,
             message_text: "hello".into(),
             reply_to_message_id: None,

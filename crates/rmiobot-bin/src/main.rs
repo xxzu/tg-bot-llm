@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use rmiobot_agent::LlmRuntime;
 use rmiobot_config::AppConfig;
-use rmiobot_ml::build_follow_up_judge;
+use rmiobot_ml::{build_follow_up_judge, ChineseClipOnnx, StickerEmbeddingModel};
 use rmiobot_pipeline::ChatPipeline;
 use rmiobot_spam::BayesSpamConfig as SpamRuntimeConfig;
 use rmiobot_storage::{
     connect_all, BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MessageCacheStore,
-    ModerationRecordsRepo, SessionSettingsRepo, SpamWarningsRepo,
+    ModerationRecordsRepo, PersonalMemoryStore, SessionSettingsRepo, SpamWarningsRepo,
 };
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -54,6 +54,27 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let args = std::env::args().collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--check-sticker-embedding") {
+        if !config.ml.sticker_embeddings.enabled {
+            return Err(anyhow::anyhow!(
+                "ml.sticker_embeddings.enabled=false，无法执行模型自检"
+            ));
+        }
+        let model = ChineseClipOnnx::from_config(&config.ml.sticker_embeddings)
+            .await
+            .context("Chinese-CLIP 贴纸图文编码器自检初始化失败")?;
+        let vector = model
+            .embed_text("开心地回应群友")
+            .await
+            .context("Chinese-CLIP 中文查询自检失败")?;
+        println!(
+            "ok model={} dimension={} values={}",
+            model.model_id(),
+            model.dimension(),
+            vector.len()
+        );
+        return Ok(());
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--resolve-username") {
         let username = args
             .get(index + 1)
@@ -99,12 +120,27 @@ async fn main() -> Result<()> {
     bayes.ensure_ready(0).await.context("bayes 初始化失败")?;
 
     let conversations = ConversationStore::new(pools.main.clone());
+    let personal_memories = PersonalMemoryStore::new(pools.main.clone());
     let message_cache = MessageCacheStore::new(pools.main.clone());
     let media_learning = rmiobot_storage::MediaLearningStore::new(pools.main.clone());
     let sessions = SessionSettingsRepo::new(pools.main.clone());
     let rag = rag::RagRuntime::build(config.as_ref(), pools.main.clone())
         .await
         .context("RAG 运行时初始化失败")?;
+    let sticker_embeddings: Option<Arc<dyn StickerEmbeddingModel>> =
+        if config.ml.sticker_embeddings.enabled {
+            let model = ChineseClipOnnx::from_config(&config.ml.sticker_embeddings)
+                .await
+                .context("Chinese-CLIP 贴纸图文编码器初始化失败")?;
+            info!(
+                model_id = model.model_id(),
+                dimension = model.dimension(),
+                "Chinese-CLIP 贴纸图文编码器已初始化"
+            );
+            Some(Arc::new(model))
+        } else {
+            None
+        };
     let bot_token = config
         .telegram_token()
         .map_err(|error| anyhow::anyhow!(error))?;
@@ -130,15 +166,22 @@ async fn main() -> Result<()> {
     let sticker_runtime = Arc::new(agent_runtime::TelegramStickerRuntime::new(
         bot.clone(),
         media_learning.clone(),
+        sticker_embeddings.clone(),
+        config.agent.tools.sticker_min_ready_count,
     ));
     let model_selector = Arc::new(history::StorageModelSelector::new(
         sessions.clone(),
         groups.clone(),
     ));
+    let personal_memory_provider = Arc::new(history::StoragePersonalMemory::new(
+        personal_memories.clone(),
+        config.personal_memory.clone(),
+    ));
     let llm = LlmRuntime::new(config.agent.clone(), model_selector);
     let invoker = llm.build_chat_invoker(
         config.performance.clone(),
         history_provider,
+        personal_memory_provider,
         moderation_runtime,
         sticker_runtime,
     );
@@ -161,13 +204,17 @@ async fn main() -> Result<()> {
         moderation,
         bot_guard: bot_guard.clone(),
         conversations,
+        personal_memories,
         message_cache,
         media_learning,
+        sticker_embeddings,
         rag,
         sessions,
         throttle: Arc::new(throttle::ChatThrottle::new()),
         menu_sessions: Arc::new(menu_session::MenuSessionManager::new()),
     };
+
+    handlers::message::spawn_sticker_embedding_backfill(bot.clone(), state.clone());
 
     info!("RmioBot 启动中…");
     handlers::commands::register_menu(bot.clone());

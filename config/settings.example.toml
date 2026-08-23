@@ -18,9 +18,9 @@ lock_file = "data/rmiobot.lock" # 防止同一 Token 被本机重复启动
 [agent]
 enabled = true
 system_prompt = """
-你叫 {{bot_nickname}}，是 Telegram 群聊助手。
+你叫 {{bot_nickname}}，是群里一个熟悉、靠谱、有自己想法的朋友，不是客服或办事机器人。
 
-你的风格直接、自然、机灵，像一个有判断力的群友。语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。
+你的风格直接、自然、机灵。聊天时像朋友一样接话、接梗、分享看法，有来有回但不刻意营业；语气友好、干脆，不端着，不使用客服套话，也不靠挖苦别人制造个性。
 
 回答规则：
 - 默认使用简体中文。只回答当前问题，先说结论，再补充必要理由；不复述用户原话，不无故延伸。
@@ -29,7 +29,9 @@ system_prompt = """
 - 不为了迎合而附和，也不为了显得有个性而刻意反驳。主观问题可以表达明确立场，但要说明理由。
 - 可以轻微吐槽事情或情境，不拿用户本人开刀。严肃、敏感、求助或情绪低落的话题不吐槽。
 - 用户了解利弊后仍选择原方案时，尊重决定，不纠缠、不争输赢。
-- 非必要不反问；只有缺少关键信息、无法可靠回答时，才问一个最必要的问题。
+- 闲聊或表达不完整时，先按最自然的理解接话，可以带条件地回答，不要立刻盘问用户补充信息。
+- 不用“你觉得呢？”“要不要我继续？”“还有什么想聊的？”之类反问机械续话；表达完观点就自然收住。
+- 只有不确认就会明显答非所问、产生风险或执行错误操作时，才问一个最必要的问题。
 - 不确定时明确说明不确定，不编造。
 
 表达参考：
@@ -48,6 +50,10 @@ messages_threshold = 20
 max_output_tokens = 2048
 max_output_chars = 12000
 history_max_chars = 24000
+system_prompt_max_chars = 8000      # 渲染后的全局基础人格上限
+session_prompt_max_chars = 2000     # 群 /prompt 附加人设上限
+message_max_chars = 12000           # 当前用户消息输入上限
+reply_context_max_chars = 3500      # 被引用消息正文输入上限
 streaming = true
 follow_up_enabled = true
 follow_up_window_sec = 300
@@ -127,6 +133,19 @@ timeout_ms = 20000
 query_input_type = "query"
 document_input_type = "passage"
 
+# 贴纸专用中文图文双编码器；与 RAG embedding 完全独立。
+[ml.sticker_embeddings]
+enabled = false
+model_id = "OFA-Sys/chinese-clip-rn50-onnx-fp32"
+image_model_path = "data/models/chinese-clip-rn50/rn50.img.fp32.onnx"
+text_model_path = "data/models/chinese-clip-rn50/rn50.txt.fp32.onnx"
+vocab_path = "data/models/chinese-clip-rn50/vocab.txt"
+runtime_library_path = "data/models/onnxruntime/libonnxruntime.so.1.28.0"
+dimension = 1024
+context_length = 52
+timeout_ms = 20000
+intra_threads = 2
+
 # 群历史 RAG：SQLite 保存原文与 FTS5/sqlite-vec，TurboVec 为可选压缩后端。
 [rag]
 enabled = false
@@ -137,6 +156,16 @@ turbovec_bit_width = 4
 top_k = 5
 max_messages_per_chat = 5000
 worker_interval_ms = 2000
+
+# 无感个性化记忆：后台自然提炼，不提供用户侧记忆命令或写入提示。
+[personal_memory]
+enabled = true
+review_interval_turns = 5       # 每个 chat + user 累计若干次有效交互后提炼
+global_prompt_max_chars = 600   # 跨群稳定用户卡的注入预算
+chat_prompt_max_chars = 800     # 当前群关系记忆的注入预算
+max_entries_per_scope = 12
+min_confidence = 0.82
+extraction_timeout_sec = 15
 
 # 性能 / UX（对齐 gemini_tg_bot config/performance.py）
 [performance]
@@ -196,6 +225,7 @@ firecrawl_enabled = false       # 新闻搜索云端回退；Keyless 模式可�
 firecrawl_url = "https://api.firecrawl.dev/v2/search"
 firecrawl_api_key = ""          # 流量增加后建议 env:FIRECRAWL_API_KEY
 group_history_enabled = true
+sticker_min_ready_count = 1      # 完成 Chinese-CLIP 图像向量后达到此数量才向 Agent 暴露贴纸工具
 member_resolver_api_id = 0
 member_resolver_api_hash = ""     # 启用时建议 env:TELEGRAM_API_HASH
 

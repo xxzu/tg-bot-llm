@@ -6,11 +6,37 @@ use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::FileId;
 
-async fn download_limited(bot: &Bot, file_id: &FileId, max_bytes: usize) -> Result<Vec<u8>> {
-    let file = bot
-        .get_file(file_id.clone())
-        .await
-        .context("获取文件失败")?;
+pub(crate) async fn download_limited(
+    bot: &Bot,
+    file_id: &FileId,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    const GET_FILE_ATTEMPTS: u32 = 3;
+    let mut last_error = None;
+    let mut file = None;
+    for attempt in 1..=GET_FILE_ATTEMPTS {
+        match bot.get_file(file_id.clone()).await {
+            Ok(value) => {
+                file = Some(value);
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < GET_FILE_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+    }
+    let file = file.ok_or_else(|| {
+        anyhow!(
+            "获取文件失败（已重试 {GET_FILE_ATTEMPTS} 次）: {}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "未知错误".to_string())
+        )
+    })?;
     let mut stream = bot.download_file_stream(&file.path);
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -93,6 +119,23 @@ pub async fn describe_sticker(
     chat_id: i64,
 ) -> Result<String> {
     let sticker = msg.sticker().ok_or_else(|| anyhow!("消息不含表情包"))?;
+    let bytes = download_sticker_image(bot, msg, media_max_bytes).await?;
+    let mime_type = image_mime_type(&bytes);
+    let emoji = sticker.emoji.as_deref().unwrap_or("未知");
+    let prompt = format!(
+        "请用一句简短中文理解这个 Telegram 表情包表达的画面、情绪和聊天含义。不要描述文件格式，不要编造看不到的细节。关联 emoji：{emoji}"
+    );
+    llm.vision(Some(chat_id), &prompt, &bytes, mime_type, 45)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn download_sticker_image(
+    bot: &Bot,
+    msg: &Message,
+    media_max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let sticker = msg.sticker().ok_or_else(|| anyhow!("消息不含表情包"))?;
     let file_id = if sticker.is_static() {
         &sticker.file.id
     } else {
@@ -103,15 +146,7 @@ pub async fn describe_sticker(
             .file
             .id
     };
-    let bytes = download_limited(bot, file_id, media_max_bytes).await?;
-    let mime_type = image_mime_type(&bytes);
-    let emoji = sticker.emoji.as_deref().unwrap_or("未知");
-    let prompt = format!(
-        "请用一句简短中文理解这个 Telegram 表情包表达的画面、情绪和聊天含义。不要描述文件格式，不要编造看不到的细节。关联 emoji：{emoji}"
-    );
-    llm.vision(Some(chat_id), &prompt, &bytes, mime_type, 45)
-        .await
-        .map_err(Into::into)
+    download_limited(bot, file_id, media_max_bytes).await
 }
 
 fn image_mime_type(bytes: &[u8]) -> &'static str {

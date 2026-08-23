@@ -5,6 +5,7 @@ use crate::model_health::ModelHealthStatus;
 use crate::model_selection::ModelSelector;
 use crate::provider_router::{ModelTarget, ProviderHealthSnapshot};
 use crate::tools::{ModerationRuntime, StickerRuntime};
+use crate::PersonalMemoryProvider;
 use rmiobot_config::{AgentConfig, PerformanceConfig};
 use rmiobot_pipeline::LlmInvoker;
 use std::collections::HashMap;
@@ -54,8 +55,8 @@ impl From<RoutedLlmError> for InvocationError {
 /// feature; chat, streaming and tools are part of the common chat-model contract.
 #[derive(Clone)]
 pub struct LlmRuntime {
-    client: OpenAiClient,
-    agent: AgentConfig,
+    pub(crate) client: OpenAiClient,
+    pub(crate) agent: AgentConfig,
     models: Arc<dyn ModelSelector>,
 }
 
@@ -72,19 +73,21 @@ impl LlmRuntime {
         &self,
         perf: PerformanceConfig,
         history: Arc<dyn HistoryProvider>,
+        personal_memory: Arc<dyn PersonalMemoryProvider>,
         moderation: Arc<dyn ModerationRuntime>,
         stickers: Arc<dyn StickerRuntime>,
     ) -> Arc<dyn LlmInvoker> {
         Arc::new(
             DefaultLlmInvoker::new(self.client.clone(), self.agent.clone(), perf)
                 .with_history(history)
+                .with_personal_memory(personal_memory)
                 .with_model_selector(Arc::clone(&self.models))
                 .with_moderation(moderation)
                 .with_stickers(stickers),
         )
     }
 
-    async fn selected_model(&self, chat_id: i64) -> String {
+    pub(crate) async fn selected_model(&self, chat_id: i64) -> String {
         self.models
             .selected_model(chat_id)
             .await

@@ -337,8 +337,11 @@ mod tests {
     fn sample_ctx(chat_id: i64, user_id: i64, message_id: i32, text: &str) -> IncomingChatContext {
         IncomingChatContext {
             user_id,
+            sender_name: None,
+            sender_username: None,
             chat_id,
             chat_type: ChatType::Supergroup,
+            trusted_chat: None,
             message_id,
             message_text: text.into(),
             reply_to_message_id: None,

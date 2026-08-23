@@ -14,6 +14,8 @@ async fn full_flow_spam_pre_gate_blocks_pipeline() {
 
     let ctx = build_incoming_context(
         1,
+        None,
+        None,
         100,
         ChatType::Supergroup,
         1,
@@ -41,6 +43,8 @@ async fn full_flow_explicit_mention_to_mock_reply() {
 
     let ctx = build_incoming_context(
         1,
+        None,
+        None,
         100,
         ChatType::Supergroup,
         1,
@@ -79,6 +83,8 @@ async fn full_flow_follow_up_after_bot_reply() {
 
     let ctx = build_incoming_context(
         5,
+        None,
+        None,
         300,
         ChatType::Supergroup,
         51,
@@ -108,6 +114,8 @@ async fn full_flow_ai_disabled_keyword_fallback() {
 
     let ctx = build_incoming_context(
         1,
+        None,
+        None,
         100,
         ChatType::Supergroup,
         1,
@@ -142,6 +150,8 @@ async fn full_flow_output_segmentation_recorded() {
 
     let ctx = build_incoming_context(
         1,
+        None,
+        None,
         400,
         ChatType::Supergroup,
         1,

@@ -1,19 +1,26 @@
 use crate::present::{send_live_stream, send_pipeline_reply, start_typing_keepalive};
 use crate::spam;
 use crate::state::AppState;
-use rmiobot_core::{ChatType, IncomingChatContext};
+use rmiobot_agent::{
+    MemoryExtraction, MemoryExtractionAction, MemoryExtractionScope, PersonalMemoryContext,
+    PersonalMemoryFact,
+};
+use rmiobot_core::{AdminState, ChatType, IncomingChatContext, TrustedChatContext};
 use rmiobot_pipeline::{build_incoming_context, classify_for_pre_gate, BotConversationTurn};
 use rmiobot_storage::GroupSettings;
+use rmiobot_storage::{PersonalMemoryMutation, GLOBAL_MEMORY_SCOPE};
 use teloxide::prelude::*;
 use teloxide::sugar::request::RequestReplyExt;
-use teloxide::types::Me;
-use tracing::{debug, warn};
+use teloxide::types::{ChatMemberKind, FileId, Me, UserId};
+use tracing::{debug, info, warn};
 
 pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> ResponseResult<()> {
     let Some(user) = msg.from.clone() else {
         return Ok(());
     };
     let user_id = user.id.0 as i64;
+    let sender_name = Some(user.full_name());
+    let sender_username = user.username.clone();
     let from_bot = user.is_bot;
 
     let me: Me = bot.get_me().await?;
@@ -119,6 +126,8 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         }
         let mut media_ctx = build_incoming_context(
             user_id,
+            sender_name.clone(),
+            sender_username.clone(),
             chat_id,
             chat_type,
             msg.id.0,
@@ -184,6 +193,19 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     .conversations
                     .append_assistant(chat_id, &reply, msg.id.0 + 1)
                     .await;
+                if state.config.personal_memory.enabled
+                    && !from_bot
+                    && !looks_like_delivery_error(&reply)
+                {
+                    spawn_personal_memory_review(
+                        state.clone(),
+                        user_id,
+                        chat_id,
+                        msg.id.0,
+                        prompt,
+                        reply,
+                    );
+                }
             }
             Err(error) => {
                 warn!(?error, chat_id, "图片理解失败");
@@ -216,10 +238,17 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         if !media_ai_enabled {
             return Ok(());
         }
+        let semantic_learning_claimed = if from_bot || !chat_type.is_group_like() {
+            false
+        } else {
+            claim_sticker_semantic_learning(&state, chat_id, &sticker.file.unique_id.0).await
+        };
         let emoji = sticker.emoji.as_deref().unwrap_or("未知");
         let placeholder = format!("[表情包 emoji={emoji}]");
         let mut media_ctx = build_incoming_context(
             user_id,
+            sender_name.clone(),
+            sender_username.clone(),
             chat_id,
             chat_type,
             msg.id.0,
@@ -243,8 +272,29 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         if chat_type.is_group_like()
             && state.pipeline.current_trigger_kind(&media_ctx) == rmiobot_core::TriggerKind::None
         {
+            if semantic_learning_claimed {
+                spawn_sticker_semantic_learning(
+                    bot.clone(),
+                    msg.clone(),
+                    state.clone(),
+                    chat_id,
+                    sticker.file.unique_id.0.clone(),
+                );
+            }
             return Ok(());
         }
+        if semantic_learning_claimed {
+            if let Err(error) =
+                learn_sticker_semantics(&bot, &msg, &state, chat_id, &sticker.file.unique_id.0)
+                    .await
+            {
+                mark_sticker_learning_failed(&state, chat_id, &sticker.file.unique_id.0, &error)
+                    .await;
+                warn!(?error, chat_id, "Chinese-CLIP 表情包学习失败");
+            }
+        }
+        // 图文索引不再依赖生成式视觉模型；只有贴纸本身显式触发对话时，
+        // 才额外生成自然语言描述供主对话理解。
         let understanding = match crate::media::describe_sticker(
             &bot,
             &msg,
@@ -254,16 +304,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         )
         .await
         {
-            Ok(description) => {
-                if let Err(error) = state
-                    .media_learning
-                    .describe_sticker(chat_id, &sticker.file.unique_id.0, &description)
-                    .await
-                {
-                    warn!(?error, chat_id, "保存表情包理解结果失败");
-                }
-                description
-            }
+            Ok(description) => description,
             Err(error) => {
                 warn!(
                     ?error,
@@ -331,6 +372,8 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
     if chat_type.is_group_like() && bayes_enabled && !is_sticker {
         let ctx_probe = build_incoming_context(
             user_id,
+            sender_name.clone(),
+            sender_username.clone(),
             chat_id,
             chat_type,
             msg.id.0,
@@ -361,6 +404,8 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
 
     let mut ctx = build_incoming_context(
         user_id,
+        sender_name,
+        sender_username,
         chat_id,
         chat_type,
         msg.id.0,
@@ -403,9 +448,21 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
     }
 
     let bot_guard_enabled = state.config.bot_guard.enabled && group_settings.bot_guard_enabled;
-    let typing_task = if ai_enabled
-        && state.pipeline.current_trigger_kind(&ctx) != rmiobot_core::TriggerKind::None
-    {
+    let trigger_kind = state.pipeline.current_trigger_kind(&ctx);
+    if ai_enabled && chat_type.is_group_like() && trigger_kind != rmiobot_core::TriggerKind::None {
+        ctx.trusted_chat = Some(
+            load_trusted_chat_context(
+                &bot,
+                msg.chat.id,
+                msg.chat.title().map(str::to_owned),
+                me.id,
+                user.id,
+                operator_is_anonymous_admin,
+            )
+            .await,
+        );
+    }
+    let typing_task = if ai_enabled && trigger_kind != rmiobot_core::TriggerKind::None {
         Some(
             start_typing_keepalive(
                 &bot,
@@ -492,6 +549,19 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                 let keep = state.config.performance.short_term_memory_rounds * 4;
                 let _ = state.conversations.prune(chat_id, keep).await;
             }
+            if state.config.personal_memory.enabled
+                && !from_bot
+                && !looks_like_delivery_error(&reply)
+            {
+                spawn_personal_memory_review(
+                    state.clone(),
+                    user_id,
+                    chat_id,
+                    msg.id.0,
+                    text.clone(),
+                    reply,
+                );
+            }
         } else {
             debug!(
                 chat_id,
@@ -502,6 +572,456 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
     }
 
     Ok(())
+}
+
+fn spawn_personal_memory_review(
+    state: AppState,
+    user_id: i64,
+    chat_id: i64,
+    message_id: i32,
+    current_user_message: String,
+    assistant_reply: String,
+) {
+    tokio::spawn(async move {
+        let config = &state.config.personal_memory;
+        let high_signal = has_personal_memory_signal(&current_user_message);
+        let due = match state
+            .personal_memories
+            .claim_review(user_id, chat_id, config.review_interval_turns, high_signal)
+            .await
+        {
+            Ok(due) => due,
+            Err(error) => {
+                warn!(?error, user_id, chat_id, "认领个性化记忆提炼失败，静默跳过");
+                return;
+            }
+        };
+        if !due {
+            return;
+        }
+
+        let recent = match state
+            .conversations
+            .recent_user_messages(chat_id, user_id, config.review_interval_turns.clamp(3, 10))
+            .await
+        {
+            Ok(messages) if !messages.is_empty() => messages,
+            Ok(_) => vec![current_user_message],
+            Err(error) => {
+                warn!(
+                    ?error,
+                    user_id, chat_id, "读取记忆提炼上下文失败，使用当前消息"
+                );
+                vec![current_user_message]
+            }
+        };
+        let existing = match state
+            .personal_memories
+            .snapshot(
+                user_id,
+                chat_id,
+                config.min_confidence,
+                config.max_entries_per_scope,
+            )
+            .await
+        {
+            Ok(snapshot) => PersonalMemoryContext {
+                global: snapshot
+                    .global
+                    .into_iter()
+                    .map(|entry| PersonalMemoryFact {
+                        key: entry.memory_key,
+                        content: entry.content,
+                    })
+                    .collect(),
+                chat: snapshot
+                    .chat
+                    .into_iter()
+                    .map(|entry| PersonalMemoryFact {
+                        key: entry.memory_key,
+                        content: entry.content,
+                    })
+                    .collect(),
+            },
+            Err(error) => {
+                warn!(
+                    ?error,
+                    user_id, chat_id, "读取已有个性化记忆失败，按空记忆提炼"
+                );
+                PersonalMemoryContext::default()
+            }
+        };
+
+        let extracted = match state
+            .llm
+            .extract_personal_memory(
+                chat_id,
+                &recent,
+                &assistant_reply,
+                &existing,
+                config.extraction_timeout_sec,
+            )
+            .await
+        {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                debug!(%error, user_id, chat_id, "后台个性化记忆提炼失败，静默跳过");
+                return;
+            }
+        };
+
+        let mut applied = 0_u64;
+        for extraction in extracted {
+            let Some(mutation) = memory_mutation(extraction, chat_id, config.min_confidence) else {
+                continue;
+            };
+            match state
+                .personal_memories
+                .apply_mutations(
+                    user_id,
+                    chat_id,
+                    message_id,
+                    &[mutation],
+                    config.min_confidence,
+                    config.max_entries_per_scope,
+                )
+                .await
+            {
+                Ok(count) => applied += count,
+                Err(error) => {
+                    warn!(?error, user_id, chat_id, "个性化记忆候选未通过安全校验");
+                }
+            }
+        }
+        if applied > 0 {
+            debug!(user_id, chat_id, applied, "后台个性化记忆已自然更新");
+        }
+    });
+}
+
+fn memory_mutation(
+    extraction: MemoryExtraction,
+    chat_id: i64,
+    min_confidence: f64,
+) -> Option<PersonalMemoryMutation> {
+    if !extraction.confidence.is_finite() || extraction.confidence < min_confidence {
+        return None;
+    }
+    let scope_chat_id = match extraction.scope {
+        MemoryExtractionScope::Global => GLOBAL_MEMORY_SCOPE,
+        MemoryExtractionScope::Chat => chat_id,
+    };
+    match extraction.action {
+        MemoryExtractionAction::Remove => Some(PersonalMemoryMutation::Remove {
+            scope_chat_id,
+            memory_key: extraction.key,
+        }),
+        MemoryExtractionAction::Upsert => Some(PersonalMemoryMutation::Upsert {
+            scope_chat_id: if extraction.kind == "relationship" {
+                chat_id
+            } else {
+                scope_chat_id
+            },
+            memory_key: extraction.key,
+            kind: extraction.kind,
+            content: extraction.content,
+            confidence: extraction.confidence,
+        }),
+    }
+}
+
+fn has_personal_memory_signal(text: &str) -> bool {
+    let normalized = text.trim().to_ascii_lowercase();
+    [
+        "我叫",
+        "叫我",
+        "称呼我",
+        "我是",
+        "我喜欢",
+        "我不喜欢",
+        "我讨厌",
+        "我偏好",
+        "我习惯",
+        "我一般",
+        "我一直",
+        "我现在用",
+        "我改用",
+        "别叫我",
+        "不要叫我",
+        "其实我",
+        "不是，我",
+        "记住",
+    ]
+    .iter()
+    .any(|signal| normalized.contains(signal))
+}
+
+fn looks_like_delivery_error(reply: &str) -> bool {
+    let reply = reply.trim();
+    reply.starts_with('⚠')
+        || reply.starts_with('❌')
+        || reply.contains("模型响应超时")
+        || reply.contains("模型未配置")
+        || reply.contains("暂时无法连接模型")
+}
+
+pub(crate) fn spawn_sticker_embedding_backfill(bot: Bot, state: AppState) {
+    let Some(embeddings) = state.sticker_embeddings.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let candidates = match state
+            .media_learning
+            .stickers_needing_learning(embeddings.model_id(), embeddings.dimension(), 100)
+            .await
+        {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                warn!(?error, "读取待回填表情包失败");
+                return;
+            }
+        };
+        let total = candidates.len();
+        let mut completed = 0usize;
+        for candidate in candidates {
+            match state
+                .media_learning
+                .claim_sticker_learning(
+                    candidate.chat_id,
+                    &candidate.file_unique_id,
+                    embeddings.model_id(),
+                    embeddings.dimension(),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    warn!(?error, chat_id = candidate.chat_id, "认领表情包回填失败");
+                    continue;
+                }
+            }
+            let result = async {
+                let bytes = crate::media::download_limited(
+                    &bot,
+                    &FileId(candidate.file_id.clone()),
+                    state.config.agent.media_max_bytes,
+                )
+                .await?;
+                let embedding = embeddings.embed_image(&bytes).await?;
+                let description = sticker_metadata_description(
+                    candidate.emoji.as_deref(),
+                    candidate.set_name.as_deref(),
+                );
+                state
+                    .media_learning
+                    .complete_sticker_learning(
+                        candidate.chat_id,
+                        &candidate.file_unique_id,
+                        &description,
+                        embeddings.model_id(),
+                        &embedding,
+                    )
+                    .await
+            }
+            .await;
+            match result {
+                Ok(()) => completed += 1,
+                Err(error) => {
+                    mark_sticker_learning_failed(
+                        &state,
+                        candidate.chat_id,
+                        &candidate.file_unique_id,
+                        &error,
+                    )
+                    .await;
+                    warn!(
+                        ?error,
+                        chat_id = candidate.chat_id,
+                        file_unique_id = %candidate.file_unique_id,
+                        "表情包启动回填失败，保留为可重试"
+                    );
+                }
+            }
+        }
+        info!(total, completed, "Chinese-CLIP 表情包启动回填完成");
+    });
+}
+
+async fn claim_sticker_semantic_learning(
+    state: &AppState,
+    chat_id: i64,
+    file_unique_id: &str,
+) -> bool {
+    let Some(embeddings) = state.sticker_embeddings.as_ref() else {
+        return false;
+    };
+    match state
+        .media_learning
+        .claim_sticker_learning(
+            chat_id,
+            file_unique_id,
+            embeddings.model_id(),
+            embeddings.dimension(),
+        )
+        .await
+    {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            warn!(?error, chat_id, "认领表情包语义学习任务失败");
+            false
+        }
+    }
+}
+
+fn spawn_sticker_semantic_learning(
+    bot: Bot,
+    msg: Message,
+    state: AppState,
+    chat_id: i64,
+    file_unique_id: String,
+) {
+    tokio::spawn(async move {
+        match learn_sticker_semantics(&bot, &msg, &state, chat_id, &file_unique_id).await {
+            Ok(()) => info!(chat_id, "Chinese-CLIP 表情包图像向量学习完成"),
+            Err(error) => {
+                mark_sticker_learning_failed(&state, chat_id, &file_unique_id, &error).await;
+                warn!(?error, chat_id, "后台表情包语义学习失败");
+            }
+        }
+    });
+}
+
+async fn learn_sticker_semantics(
+    bot: &Bot,
+    msg: &Message,
+    state: &AppState,
+    chat_id: i64,
+    file_unique_id: &str,
+) -> anyhow::Result<()> {
+    let embeddings = state
+        .sticker_embeddings
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Chinese-CLIP 贴纸编码器未启用"))?;
+    let bytes =
+        crate::media::download_sticker_image(bot, msg, state.config.agent.media_max_bytes).await?;
+    let embedding = embeddings.embed_image(&bytes).await?;
+    let sticker = msg
+        .sticker()
+        .ok_or_else(|| anyhow::anyhow!("消息不含表情包"))?;
+    let description =
+        sticker_metadata_description(sticker.emoji.as_deref(), sticker.set_name.as_deref());
+    state
+        .media_learning
+        .complete_sticker_learning(
+            chat_id,
+            file_unique_id,
+            &description,
+            embeddings.model_id(),
+            &embedding,
+        )
+        .await?;
+    Ok(())
+}
+
+fn sticker_metadata_description(emoji: Option<&str>, set_name: Option<&str>) -> String {
+    match (emoji, set_name) {
+        (Some(emoji), Some(set_name)) => format!("Telegram 表情包；emoji={emoji}；set={set_name}"),
+        (Some(emoji), None) => format!("Telegram 表情包；emoji={emoji}"),
+        (None, Some(set_name)) => format!("Telegram 表情包；set={set_name}"),
+        (None, None) => "Telegram 表情包".to_string(),
+    }
+}
+
+async fn mark_sticker_learning_failed(
+    state: &AppState,
+    chat_id: i64,
+    file_unique_id: &str,
+    error: &anyhow::Error,
+) {
+    if let Err(store_error) = state
+        .media_learning
+        .fail_sticker_learning(chat_id, file_unique_id, &error.to_string())
+        .await
+    {
+        warn!(?store_error, chat_id, "保存表情包语义学习失败状态失败");
+    }
+}
+
+async fn load_trusted_chat_context(
+    bot: &Bot,
+    chat_id: ChatId,
+    title: Option<String>,
+    bot_user_id: UserId,
+    requester_user_id: UserId,
+    requester_is_anonymous_admin: bool,
+) -> TrustedChatContext {
+    let (bot_result, requester_result) = if requester_is_anonymous_admin {
+        (bot.get_chat_member(chat_id, bot_user_id).await, None)
+    } else {
+        let (bot_result, requester_result) = tokio::join!(
+            bot.get_chat_member(chat_id, bot_user_id),
+            bot.get_chat_member(chat_id, requester_user_id)
+        );
+        (bot_result, Some(requester_result))
+    };
+
+    let (bot_admin_state, bot_can_delete_messages, bot_can_restrict_members) = match bot_result {
+        Ok(member) => bot_permission_snapshot(&member.kind),
+        Err(error) => {
+            warn!(
+                ?error,
+                chat_id = chat_id.0,
+                "查询 Bot 群权限失败，按 unknown 继续"
+            );
+            (AdminState::Unknown, None, None)
+        }
+    };
+    let requester_admin_state = if requester_is_anonymous_admin {
+        AdminState::Administrator
+    } else {
+        match requester_result {
+            Some(Ok(member)) => admin_state(&member.kind),
+            Some(Err(error)) => {
+                warn!(
+                    ?error,
+                    chat_id = chat_id.0,
+                    user_id = requester_user_id.0,
+                    "查询请求者群权限失败，按 unknown 继续"
+                );
+                AdminState::Unknown
+            }
+            None => AdminState::Unknown,
+        }
+    };
+
+    TrustedChatContext {
+        title,
+        bot_admin_state,
+        bot_can_delete_messages,
+        bot_can_restrict_members,
+        requester_admin_state,
+    }
+}
+
+fn admin_state(kind: &ChatMemberKind) -> AdminState {
+    match kind {
+        ChatMemberKind::Owner(_) => AdminState::Owner,
+        ChatMemberKind::Administrator(_) => AdminState::Administrator,
+        _ => AdminState::NonAdministrator,
+    }
+}
+
+fn bot_permission_snapshot(kind: &ChatMemberKind) -> (AdminState, Option<bool>, Option<bool>) {
+    match kind {
+        ChatMemberKind::Owner(_) => (AdminState::Owner, Some(true), Some(true)),
+        ChatMemberKind::Administrator(admin) => (
+            AdminState::Administrator,
+            Some(admin.can_delete_messages),
+            Some(admin.can_restrict_members),
+        ),
+        _ => (AdminState::NonAdministrator, Some(false), Some(false)),
+    }
 }
 
 async fn enforce_image_violation(
@@ -744,4 +1264,108 @@ fn mentions_bot(text: &str, bot_username: &str) -> bool {
     }
     text.to_lowercase()
         .contains(&format!("@{bot_username}").to_lowercase())
+}
+
+#[cfg(test)]
+mod trusted_chat_tests {
+    use super::*;
+    use teloxide::types::{Administrator, Owner};
+
+    #[test]
+    fn maps_owner_and_non_admin_states() {
+        let owner = ChatMemberKind::Owner(Owner {
+            custom_title: None,
+            is_anonymous: false,
+        });
+        assert_eq!(admin_state(&owner), AdminState::Owner);
+        assert_eq!(
+            bot_permission_snapshot(&owner),
+            (AdminState::Owner, Some(true), Some(true))
+        );
+        assert_eq!(
+            admin_state(&ChatMemberKind::Left),
+            AdminState::NonAdministrator
+        );
+        assert_eq!(
+            bot_permission_snapshot(&ChatMemberKind::Left),
+            (AdminState::NonAdministrator, Some(false), Some(false))
+        );
+    }
+
+    #[test]
+    fn preserves_individual_bot_admin_permissions() {
+        let administrator = ChatMemberKind::Administrator(Administrator {
+            custom_title: None,
+            is_anonymous: false,
+            can_be_edited: false,
+            can_manage_chat: true,
+            can_change_info: false,
+            can_post_messages: false,
+            can_edit_messages: false,
+            can_delete_messages: true,
+            can_post_stories: false,
+            can_edit_stories: false,
+            can_delete_stories: false,
+            can_manage_video_chats: false,
+            can_invite_users: false,
+            can_restrict_members: false,
+            can_pin_messages: false,
+            can_manage_topics: false,
+            can_promote_members: false,
+        });
+
+        assert_eq!(admin_state(&administrator), AdminState::Administrator);
+        assert_eq!(
+            bot_permission_snapshot(&administrator),
+            (AdminState::Administrator, Some(true), Some(false))
+        );
+    }
+
+    #[test]
+    fn memory_signals_trigger_without_user_commands() {
+        assert!(has_personal_memory_signal("其实我更喜欢短一点的回答"));
+        assert!(has_personal_memory_signal("以后叫我阿七"));
+        assert!(!has_personal_memory_signal("Rust 的生命周期怎么理解"));
+    }
+
+    #[test]
+    fn relationship_memory_is_forced_into_current_chat_scope() {
+        let mutation = memory_mutation(
+            MemoryExtraction {
+                action: MemoryExtractionAction::Upsert,
+                scope: MemoryExtractionScope::Global,
+                key: "relationship.running_joke".into(),
+                kind: "relationship".into(),
+                content: "在本群把周一叫副本重置日".into(),
+                confidence: 0.95,
+            },
+            -100,
+            0.82,
+        )
+        .expect("mutation");
+        assert!(matches!(
+            mutation,
+            PersonalMemoryMutation::Upsert {
+                scope_chat_id: -100,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn low_confidence_memory_is_dropped_silently() {
+        let mutation = memory_mutation(
+            MemoryExtraction {
+                action: MemoryExtractionAction::Upsert,
+                scope: MemoryExtractionScope::Global,
+                key: "interest.rust".into(),
+                kind: "interest".into(),
+                content: "长期关注 Rust".into(),
+                confidence: 0.6,
+            },
+            1,
+            0.82,
+        );
+        assert!(mutation.is_none());
+    }
 }

@@ -1,9 +1,11 @@
 use rmiobot_agent::LlmRuntime;
 use rmiobot_config::AppConfig;
+use rmiobot_ml::StickerEmbeddingModel;
 use rmiobot_pipeline::{BotConversationStore, ChatPipeline};
 use rmiobot_storage::{
     BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MediaLearningStore,
-    MessageCacheStore, ModerationRecordsRepo, SessionSettingsRepo, SpamWarningsRepo,
+    MessageCacheStore, ModerationRecordsRepo, PersonalMemoryStore, SessionSettingsRepo,
+    SpamWarningsRepo,
 };
 use std::sync::Arc;
 
@@ -19,8 +21,10 @@ pub struct AppState {
     pub moderation: ModerationRecordsRepo,
     pub bot_guard: BotGuardRepo,
     pub conversations: ConversationStore,
+    pub personal_memories: PersonalMemoryStore,
     pub message_cache: MessageCacheStore,
     pub media_learning: MediaLearningStore,
+    pub sticker_embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
     pub rag: Option<Arc<crate::rag::RagRuntime>>,
     pub sessions: SessionSettingsRepo,
     pub throttle: Arc<crate::throttle::ChatThrottle>,

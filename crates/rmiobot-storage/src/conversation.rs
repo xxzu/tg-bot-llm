@@ -9,8 +9,10 @@ pub const ROLE_ASSISTANT: &str = "assistant";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMessage {
+    pub user_id: i64,
     pub role: String,
     pub content: String,
+    pub message_id: i32,
 }
 
 #[derive(Clone)]
@@ -83,10 +85,10 @@ impl ConversationStore {
             return Ok(Vec::new());
         }
         // 先按 id 倒序取最近 N，再翻转为正序。
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(i64, String, String, i32)> = sqlx::query_as(
             r#"
-            SELECT role, content FROM (
-                SELECT id, role, content FROM conversation_messages
+            SELECT user_id, role, content, message_id FROM (
+                SELECT id, user_id, role, content, message_id FROM conversation_messages
                 WHERE chat_id = ?
                 ORDER BY id DESC
                 LIMIT ?
@@ -100,8 +102,42 @@ impl ConversationStore {
 
         Ok(rows
             .into_iter()
-            .map(|(role, content)| ConversationMessage { role, content })
+            .map(|(user_id, role, content, message_id)| ConversationMessage {
+                user_id,
+                role,
+                content,
+                message_id,
+            })
             .collect())
+    }
+
+    /// 取当前 chat 中某个用户最近的发言，供回答后的个性化记忆提炼使用。
+    pub async fn recent_user_messages(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        max_messages: u32,
+    ) -> Result<Vec<String>> {
+        if max_messages == 0 || user_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT content FROM (
+                SELECT id, content FROM conversation_messages
+                WHERE chat_id = ? AND user_id = ? AND role = ?
+                ORDER BY id DESC
+                LIMIT ?
+            ) ORDER BY id ASC
+            "#,
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .bind(ROLE_USER)
+        .bind(max_messages as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(content,)| content).collect())
     }
 
     /// 清理某 chat 早于保留窗口的旧消息（避免无限增长）。保留最近 `keep` 条。
@@ -149,6 +185,8 @@ mod tests {
         assert_eq!(recent[0].content, "你好");
         assert_eq!(recent[2].content, "讲讲 Rust");
         assert_eq!(recent[1].role, ROLE_ASSISTANT);
+        assert_eq!(recent[0].user_id, 10);
+        assert_eq!(recent[2].message_id, 3);
     }
 
     #[tokio::test]

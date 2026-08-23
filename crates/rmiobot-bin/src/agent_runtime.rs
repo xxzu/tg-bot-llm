@@ -5,11 +5,13 @@ use grammers_mtsender::SenderPool;
 use grammers_session::storages::MemorySession;
 use rmiobot_agent::{ModerationRuntime, StickerRuntime};
 use rmiobot_config::AgentToolsConfig;
+use rmiobot_ml::StickerEmbeddingModel;
 use rmiobot_storage::{
     GroupSettingsRepo, MediaLearningStore, MessageCacheStore, ModerationRecordsRepo,
     SpamWarningsRepo,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{ChatPermissions, FileId, InputFile, MessageId, UserId};
 use tracing::{info, warn};
@@ -20,23 +22,82 @@ const MAX_MUTE_SECONDS: u64 = 2_592_000;
 pub struct TelegramStickerRuntime {
     bot: Bot,
     media: MediaLearningStore,
+    embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
+    min_ready_count: u32,
 }
 
 impl TelegramStickerRuntime {
-    pub fn new(bot: Bot, media: MediaLearningStore) -> Self {
-        Self { bot, media }
+    pub fn new(
+        bot: Bot,
+        media: MediaLearningStore,
+        embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
+        min_ready_count: u32,
+    ) -> Self {
+        Self {
+            bot,
+            media,
+            embeddings,
+            min_ready_count: min_ready_count.max(1),
+        }
     }
 }
 
 #[async_trait]
 impl StickerRuntime for TelegramStickerRuntime {
-    async fn send(&self, chat_id: i64, query: &str) -> Result<String, String> {
-        let sticker = self
+    async fn is_available(&self, chat_id: i64) -> bool {
+        if chat_id >= 0 {
+            return false;
+        }
+        let Some(embeddings) = self.embeddings.as_ref() else {
+            return false;
+        };
+        match self
             .media
-            .find_sticker(chat_id, query)
+            .ready_sticker_count(chat_id, embeddings.model_id(), embeddings.dimension())
             .await
-            .map_err(|error| format!("查找表情包失败: {error}"))?
-            .ok_or_else(|| "当前聊天还没学到匹配的表情包".to_string())?;
+        {
+            Ok(count) => count >= self.min_ready_count,
+            Err(error) => {
+                warn!(?error, chat_id, "检查语义表情包库存失败，隐藏工具");
+                false
+            }
+        }
+    }
+
+    async fn send(&self, chat_id: i64, query: &str) -> Result<String, String> {
+        let Some(embeddings) = self.embeddings.as_ref() else {
+            return Ok("未发送表情包：Chinese-CLIP 检索尚未配置，请直接用文字回复。".to_string());
+        };
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok("未发送表情包：缺少要表达的情绪或含义。".to_string());
+        }
+        let embedding = match embeddings.embed_text(query).await {
+            Ok(embedding) => embedding,
+            Err(error) => {
+                warn!(
+                    ?error,
+                    chat_id, "Chinese-CLIP 文本编码失败，按未发送返回 Agent"
+                );
+                return Ok("未发送表情包：暂时无法理解查询含义，请直接用文字回复。".to_string());
+            }
+        };
+        let sticker = match self
+            .media
+            .find_semantic_sticker(chat_id, embeddings.model_id(), &embedding)
+            .await
+        {
+            Ok(Some(sticker)) => sticker,
+            Ok(None) => {
+                return Ok(
+                    "未发送表情包：当前群还没有完成语义学习的候选，请直接用文字回复。".to_string(),
+                );
+            }
+            Err(error) => {
+                warn!(?error, chat_id, "语义表情包检索失败，按未发送返回 Agent");
+                return Ok(format!("未发送表情包：{error}。请直接用文字回复。"));
+            }
+        };
         self.bot
             .send_sticker(ChatId(chat_id), InputFile::file_id(FileId(sticker.file_id)))
             .await

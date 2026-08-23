@@ -6,6 +6,8 @@ use crate::trigger::{classify_trigger, has_nickname_wake, has_wake_word};
 #[allow(clippy::too_many_arguments)]
 pub fn build_incoming_context(
     user_id: i64,
+    sender_name: Option<String>,
+    sender_username: Option<String>,
     chat_id: i64,
     chat_type: ChatType,
     message_id: i32,
@@ -26,8 +28,11 @@ pub fn build_incoming_context(
 
     let mut ctx = IncomingChatContext {
         user_id,
+        sender_name,
+        sender_username,
         chat_id,
         chat_type,
+        trusted_chat: None,
         message_id,
         message_text,
         reply_to_message_id,
@@ -63,6 +68,8 @@ mod tests {
     fn explicit_mention_sets_trigger() {
         let ctx = build_incoming_context(
             1,
+            Some("Alice".into()),
+            Some("alice".into()),
             100,
             ChatType::Supergroup,
             1,
@@ -86,6 +93,8 @@ mod tests {
         perf.bot_nickname = "喵喵".into();
         let ctx = build_incoming_context(
             1,
+            None,
+            None,
             100,
             ChatType::Supergroup,
             1,
@@ -108,6 +117,8 @@ mod tests {
     fn preserves_reply_context_for_dispatch() {
         let ctx = build_incoming_context(
             1,
+            Some("Alice".into()),
+            Some("alice".into()),
             100,
             ChatType::Supergroup,
             2,
@@ -125,5 +136,7 @@ mod tests {
 
         assert_eq!(ctx.reply_to_sender_name.as_deref(), Some("Alice"));
         assert_eq!(ctx.reply_to_message_text.as_deref(), Some("被引用的正文"));
+        assert_eq!(ctx.sender_name.as_deref(), Some("Alice"));
+        assert_eq!(ctx.sender_username.as_deref(), Some("alice"));
     }
 }

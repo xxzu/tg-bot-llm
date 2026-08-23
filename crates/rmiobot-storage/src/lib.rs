@@ -8,6 +8,7 @@ mod legacy_migration;
 mod media_learning;
 mod message_cache;
 mod moderation_records;
+mod personal_memory;
 mod pool;
 mod rag_store;
 mod session_settings;
@@ -23,9 +24,13 @@ pub use group_config::{GroupSettings, GroupSettingsRepo};
 pub use legacy_migration::{
     backup_sqlite, migrate_bayes, migrate_group_admin, LegacyMigrationReport,
 };
-pub use media_learning::{LearnedSticker, MediaLearningStore};
+pub use media_learning::{LearnedSticker, MediaLearningStore, StickerLearningCandidate};
 pub use message_cache::{CachedMessage, KnownGroupMember, MessageCacheStore};
 pub use moderation_records::{ActiveBan, IgnoredUser, ModerationRecordsRepo, ViolationStats};
+pub use personal_memory::{
+    PersonalMemoryEntry, PersonalMemoryMutation, PersonalMemorySnapshot, PersonalMemoryStore,
+    GLOBAL_MEMORY_SCOPE,
+};
 pub use pool::{connect_all, connect_bayes, connect_main, StoragePools};
 pub use rag_store::{
     RagChunk, RagSearchFilter, RagSearchHit, RagStore, RAG_STATUS_FAILED, RAG_STATUS_PENDING,
