@@ -426,6 +426,8 @@ impl DefaultLlmInvoker {
             tools: &specs,
             max_rounds: self.agent.tools.max_iterations,
             timeout_sec: self.perf.chat_tools_timeout_sec,
+            max_output_tokens: self.agent.max_output_tokens.max(1),
+            temperature: self.agent.temperature,
         };
         let result = if self.agent.streaming {
             let (tx, relay) = live_stream_relay(stream_tx.clone(), self.agent.max_output_chars);

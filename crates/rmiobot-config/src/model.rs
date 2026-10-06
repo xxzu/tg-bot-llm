@@ -138,6 +138,9 @@ pub struct AgentConfig {
     /// 单次对话生成的最大 token 数，防止上游模型失控输出。
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
+    /// 采样温度；不设置(None)则不发送该字段，沿用上游默认值。
+    #[serde(default)]
+    pub temperature: Option<f32>,
     /// 接受并保存的单条模型回复最大字符数。
     #[serde(default = "default_max_output_chars")]
     pub max_output_chars: usize,
@@ -191,6 +194,7 @@ impl Default for AgentConfig {
             image_moderation_confidence: default_image_moderation_confidence(),
             messages_threshold: default_messages_threshold(),
             max_output_tokens: default_max_output_tokens(),
+            temperature: None,
             max_output_chars: default_max_output_chars(),
             history_max_chars: default_history_max_chars(),
             system_prompt_max_chars: default_system_prompt_max_chars(),

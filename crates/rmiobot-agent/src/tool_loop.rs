@@ -10,7 +10,10 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-const MAX_OUTPUT_TOKENS: u32 = 2048;
+/// 工具循环内置的默认输出上限；生产路径一律使用 `ToolLoopRequest::max_output_tokens`
+/// （来自 `agent.max_output_tokens`），此处仅供测试构造使用。
+#[cfg(test)]
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -215,6 +218,10 @@ pub struct ToolLoopRequest<'a> {
     pub tools: &'a [ToolSpec],
     pub max_rounds: u32,
     pub timeout_sec: u64,
+    /// 单次生成的最大 token 数(来自 agent.max_output_tokens)。
+    pub max_output_tokens: u32,
+    /// 采样温度；None 表示不发送，沿用上游默认。
+    pub temperature: Option<f32>,
 }
 
 /// 工具循环 SSE 阶段的超时设置。
@@ -307,8 +314,11 @@ pub async fn run_tool_loop(
             "model": model,
             "messages": messages,
             "stream": false,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": req.max_output_tokens,
         });
+        if let Some(temp) = req.temperature {
+            body["temperature"] = serde_json::json!(temp);
+        }
         if !finalization_round {
             body["tools"] = Value::Array(tools_payload.clone());
             body["tool_choice"] = Value::String("auto".into());
@@ -900,8 +910,11 @@ pub async fn run_tool_loop_stream(
             "model": req.model,
             "messages": messages,
             "stream": true,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": req.max_output_tokens,
         });
+        if let Some(temp) = req.temperature {
+            body["temperature"] = serde_json::json!(temp);
+        }
         if !finalization_round {
             body["tools"] = Value::Array(tools_payload.clone());
             body["tool_choice"] = Value::String("auto".into());
@@ -1264,6 +1277,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 3,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let text = run_tool_loop(&http, &req, &executor).await.expect("loop");
 
@@ -1295,6 +1310,8 @@ mod tests {
             tools: &[],
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let text = run_tool_loop(&http, &req, &executor).await.expect("reply");
         assert_eq!(text, "直接回复");
@@ -1367,6 +1384,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let result = run_tool_loop(&reqwest::Client::new(), &req, &executor)
             .await
@@ -1412,6 +1431,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
 
         let result = run_tool_loop(&reqwest::Client::new(), &req, &executor)
@@ -1488,6 +1509,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
 
         let error = run_tool_loop(&reqwest::Client::new(), &req, &executor)
@@ -1531,6 +1554,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
 
         let error = run_tool_loop(&reqwest::Client::new(), &req, &executor)
@@ -1578,6 +1603,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 1,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
 
         let error = run_tool_loop(&reqwest::Client::new(), &req, &executor)
@@ -1618,6 +1645,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
 
         let error = run_tool_loop(&reqwest::Client::new(), &req, &executor)
@@ -1651,6 +1680,8 @@ mod tests {
             tools: &[],
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         let result = run_tool_loop_stream(
@@ -1724,6 +1755,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         let result = run_tool_loop_stream(
@@ -1778,6 +1811,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         let result = run_tool_loop_stream(
@@ -1829,6 +1864,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         let result = run_tool_loop_stream(
@@ -1865,6 +1902,8 @@ mod tests {
             tools: &[],
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, _rx) = mpsc::channel(8);
         let error = run_tool_loop_stream(
@@ -1939,6 +1978,8 @@ mod tests {
             tools: &[],
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         let error = run_tool_loop_stream(
@@ -1988,6 +2029,8 @@ mod tests {
             tools: &[],
             max_rounds: 1,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, _rx) = mpsc::channel(8);
         let error = run_tool_loop_stream(
@@ -2049,6 +2092,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, _rx) = mpsc::channel(8);
         let error = run_tool_loop_stream(
@@ -2102,6 +2147,8 @@ mod tests {
             tools: &demo_moderation_tools(),
             max_rounds: 2,
             timeout_sec: 5,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            temperature: None,
         };
         let (tx, _rx) = mpsc::channel(8);
         let error = run_tool_loop_stream(

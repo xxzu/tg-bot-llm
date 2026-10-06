@@ -103,6 +103,44 @@ impl MessageCacheStore {
             .collect())
     }
 
+    /// 最近 `limit` 条群消息（**含未被触发的**），按 message_id 正序返回。
+    ///
+    /// 与 `conversation_messages` 不同：后者只记录被触发的对话轮，本表缓存群内所有消息，
+    /// 因此可用于补全"用户没 @ 机器人时说的话"这段上下文。
+    pub async fn recent_messages(&self, chat_id: i64, limit: u32) -> Result<Vec<CachedMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, (i64, i32, i64, Option<String>, String, String)>(
+            r#"
+            SELECT chat_id, message_id, user_id, username, message_text, created_at
+            FROM message_cache
+            WHERE chat_id = ?
+            ORDER BY message_id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(chat_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<CachedMessage> = rows
+            .into_iter()
+            .map(
+                |(chat_id, message_id, user_id, username, message_text, created_at)| CachedMessage {
+                    chat_id,
+                    message_id,
+                    user_id,
+                    username: username.unwrap_or_default(),
+                    message_text,
+                    created_at,
+                },
+            )
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
     pub async fn prune(&self, chat_id: i64, keep: u32) -> Result<u64> {
         let result = sqlx::query(
             r#"

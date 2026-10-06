@@ -6,7 +6,8 @@ use rmiobot_pipeline::ChatPipeline;
 use rmiobot_spam::BayesSpamConfig as SpamRuntimeConfig;
 use rmiobot_storage::{
     connect_all, BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MessageCacheStore,
-    ModerationRecordsRepo, PersonalMemoryStore, SessionSettingsRepo, SpamWarningsRepo,
+    ModerationRecordsRepo, PersonalMemoryStore, SelfMemoryStore, SessionSettingsRepo,
+    SpamWarningsRepo,
 };
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
 
     let conversations = ConversationStore::new(pools.main.clone());
     let personal_memories = PersonalMemoryStore::new(pools.main.clone());
+    let self_memories = SelfMemoryStore::new(pools.main.clone());
     let message_cache = MessageCacheStore::new(pools.main.clone());
     let media_learning = rmiobot_storage::MediaLearningStore::new(pools.main.clone());
     let sessions = SessionSettingsRepo::new(pools.main.clone());
@@ -175,6 +177,7 @@ async fn main() -> Result<()> {
     ));
     let personal_memory_provider = Arc::new(history::StoragePersonalMemory::new(
         personal_memories.clone(),
+        self_memories.clone(),
         config.personal_memory.clone(),
     ));
     let llm = LlmRuntime::new(config.agent.clone(), model_selector);

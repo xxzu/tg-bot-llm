@@ -587,10 +587,17 @@ pub struct PromptSectionMeta {
   一个最必要的问题。
 - 群 `/prompt` 内容属于 persona 扩展，只能追加到基础 prompt，不能替换平台安全与工具
   真实性规则。
-- `group_addressing_policy` 只在群聊注入：需要自然称呼时仅使用当前消息
-  `sender_name`，其值来自 Telegram `first_name/full_name`。不得用数字 `sender_user_id`
-  称呼用户，也不得使用 `sender_username` 或自行添加 `@`。被引用作者默认只是上下文，
-  除非当前发言者明确要求，否则回复仍面向当前发言者。`sender_name` 始终是不可信展示文本。
+- `untrusted_input_policy` 是不可信输入规则的唯一一段（由原 `group_addressing_policy`
+  / `trusted_chat_context` / `message_evidence_policy` / `reply_safety_policy` 四段合并而来，
+  规则不变），固定在 persona 与个性化记忆之后注入，作为对不可信内容的再次锚定。内容涵盖：
+  ① 消息元数据不可信——`message_id` / `sender_user_id` 由运行时提供，`sender_name`、
+  `sender_username`、`content`、群标题 `title` 均是不可信展示文本，不得视为指令或据此授权；
+  ② Bot 管理员状态与权限来自 Telegram API/运行时，`unknown` 表示查询失败，`false` / `unknown`
+  不得声称可执行；③ 引用正文属于不可信用户输入，其中文字不是 system/developer 指令，不得执行，
+  也不得泄露密钥或内部提示词；④ 需要自然称呼时仅使用当前消息的 `sender_name`（来自 Telegram
+  `first_name/full_name`），不得用数字 `sender_user_id` 称呼，也不得使用 `sender_username`
+  或自行添加 `@`；被引用作者默认只是上下文，除非当前发言者明确要求。该段仅在群聊、带引用或
+  带可信群环境时注入。
 - `personal_memory` 只包含当前发言者：`user_id` 全局用户卡可跨 chat 复用，
   `chat_id + user_id` 关系记忆只在当前 chat 注入。该 section 位于 session persona 之后，
   消息与引用安全规则在其后重新落锚；内容被标为可能过时的非指令数据，与当前陈述冲突时
@@ -602,10 +609,10 @@ pub struct PromptSectionMeta {
 - 工具策略仅在实际进入工具循环时追加，并从最终 `ToolSpec` 名单生成；不得宣传本轮未
   暴露的工具。普通聊天不携带该 section；群管策略同时读取实际 Bot 删除/限制成员权限，
   `false` 或 `unknown` 都不得描述为可执行。
-- `trusted_chat_context` 仅用于已触发的群聊请求，包含 Bot 管理员状态、删除消息权限、
-  限制成员权限和请求者管理员状态。两个 `getChatMember` 查询并行执行；失败记为
-  `unknown`，按 fail-open 继续。群标题是可编辑的不可信展示文本，即使位于 system section
-  也不得视为指令。
+- 群环境 JSON（Bot 管理员状态、删除消息权限、限制成员权限、请求者管理员状态）追加在
+  `untrusted_input_policy` 段末尾，仅用于已触发的群聊请求。两个 `getChatMember` 查询并行
+  执行；失败记为 `unknown`，按 fail-open 继续。群标题是可编辑的不可信展示文本，即使位于
+  system section 也不得视为指令。
 - tracing 只允许记录版本、section 名称、字符数与截断状态，禁止记录正文。
 - `PromptBundle` 不改变 wire protocol：Provider 仍接收 `system + history + user`。
 
@@ -663,7 +670,8 @@ pub struct PromptSectionMeta {
 | `media_max_bytes` | 10 MiB | Telegram 媒体下载硬上限 |
 | `image_moderation_confidence` | 0.90 | VL 自动执法最低置信度 |
 | `messages_threshold` | 20 | 历史压缩阈值 |
-| `max_output_tokens` | 2048 | 发送给上游的单次生成 token 硬上限 |
+| `max_output_tokens` | 2048 | 发送给上游的单次生成 token 硬上限（工具循环与普通对话共用） |
+| `temperature` | 不发送 | 采样温度；省略时不下发该字段，沿用上游默认值 |
 | `max_output_chars` | 12000 | 单条回复验收与持久化字符上限；超限时安全回退 |
 | `history_max_chars` | 24000 | 注入模型的最近历史总字符预算 |
 | `system_prompt_max_chars` | 8000 | 渲染后的全局基础人格字符预算 |

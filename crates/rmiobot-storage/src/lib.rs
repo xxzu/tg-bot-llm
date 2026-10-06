@@ -11,6 +11,7 @@ mod moderation_records;
 mod personal_memory;
 mod pool;
 mod rag_store;
+mod self_memory;
 mod session_settings;
 mod spam_warnings;
 
@@ -36,5 +37,6 @@ pub use rag_store::{
     RagChunk, RagSearchFilter, RagSearchHit, RagStore, RAG_STATUS_FAILED, RAG_STATUS_PENDING,
     RAG_STATUS_READY,
 };
+pub use self_memory::{SelfMemoryEntry, SelfMemoryStore};
 pub use session_settings::SessionSettingsRepo;
 pub use spam_warnings::SpamWarningsRepo;

@@ -652,6 +652,8 @@ fn spawn_personal_memory_review(
                     .map(|entry| PersonalMemoryFact {
                         key: entry.memory_key,
                         content: entry.content,
+                        tags: entry.tags,
+                        valid_from: entry.valid_from,
                     })
                     .collect(),
                 chat: snapshot
@@ -660,8 +662,13 @@ fn spawn_personal_memory_review(
                     .map(|entry| PersonalMemoryFact {
                         key: entry.memory_key,
                         content: entry.content,
+                        tags: entry.tags,
+                        valid_from: entry.valid_from,
                     })
                     .collect(),
+                // 提炼只需要细粒度事实，画像与自我笔记不参与。
+                profile: None,
+                self_notes: Vec::new(),
             },
             Err(error) => {
                 warn!(
@@ -691,7 +698,7 @@ fn spawn_personal_memory_review(
         };
 
         let mut applied = 0_u64;
-        for extraction in extracted {
+        for extraction in extracted.memories {
             let Some(mutation) = memory_mutation(extraction, chat_id, config.min_confidence) else {
                 continue;
             };
@@ -711,6 +718,16 @@ fn spawn_personal_memory_review(
                 Err(error) => {
                     warn!(?error, user_id, chat_id, "个性化记忆候选未通过安全校验");
                 }
+            }
+        }
+        if let Some(profile) = extracted.profile.as_deref() {
+            match state
+                .personal_memories
+                .save_profile(user_id, profile, chat_id)
+                .await
+            {
+                Ok(()) => debug!(user_id, chat_id, "用户画像已更新"),
+                Err(error) => warn!(?error, user_id, chat_id, "写入用户画像失败，静默跳过"),
             }
         }
         if applied > 0 {
@@ -746,6 +763,8 @@ fn memory_mutation(
             kind: extraction.kind,
             content: extraction.content,
             confidence: extraction.confidence,
+            tags: extraction.tags,
+            valid_from: extraction.valid_from,
         }),
     }
 }
@@ -1358,6 +1377,8 @@ mod trusted_chat_tests {
                 kind: "relationship".into(),
                 content: "在本群把周一叫副本重置日".into(),
                 confidence: 0.95,
+                tags: Vec::new(),
+                valid_from: None,
             },
             -100,
             0.82,
@@ -1382,6 +1403,8 @@ mod trusted_chat_tests {
                 kind: "interest".into(),
                 content: "长期关注 Rust".into(),
                 confidence: 0.6,
+                tags: Vec::new(),
+                valid_from: None,
             },
             1,
             0.82,

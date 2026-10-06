@@ -11,6 +11,10 @@ pub struct PersonalMemoryEntry {
     pub kind: String,
     pub content: String,
     pub confidence: f64,
+    /// 自由标签（如 ["地点","饮食"]），用于画像聚合与调试；存库为逗号分隔。
+    pub tags: Vec<String>,
+    /// 该事实的生效时间（YYYY-MM-DD）；None 表示未知。
+    pub valid_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -27,6 +31,10 @@ pub enum PersonalMemoryMutation {
         kind: String,
         content: String,
         confidence: f64,
+        /// 自由标签；空表示未标注。
+        tags: Vec<String>,
+        /// 生效时间（YYYY-MM-DD）；None 表示未知。
+        valid_from: Option<String>,
     },
     Remove {
         scope_chat_id: i64,
@@ -75,9 +83,9 @@ impl PersonalMemoryStore {
         min_confidence: f64,
         limit: u32,
     ) -> Result<Vec<PersonalMemoryEntry>> {
-        let rows = sqlx::query_as::<_, (i64, String, String, String, f64)>(
+        let rows = sqlx::query_as::<_, (i64, String, String, String, f64, Option<String>, Option<String>)>(
             r#"
-            SELECT scope_chat_id, memory_key, kind, content, confidence
+            SELECT scope_chat_id, memory_key, kind, content, confidence, tags, valid_from
             FROM personal_memories
             WHERE user_id = ? AND scope_chat_id = ? AND confidence >= ?
             ORDER BY confidence DESC, updated_at DESC, id DESC
@@ -93,12 +101,16 @@ impl PersonalMemoryStore {
         Ok(rows
             .into_iter()
             .map(
-                |(scope_chat_id, memory_key, kind, content, confidence)| PersonalMemoryEntry {
-                    scope_chat_id,
-                    memory_key,
-                    kind,
-                    content,
-                    confidence,
+                |(scope_chat_id, memory_key, kind, content, confidence, tags, valid_from)| {
+                    PersonalMemoryEntry {
+                        scope_chat_id,
+                        memory_key,
+                        kind,
+                        content,
+                        confidence,
+                        tags: split_tags(tags.as_deref()),
+                        valid_from,
+                    }
                 },
             )
             .collect())
@@ -173,6 +185,8 @@ impl PersonalMemoryStore {
                     kind,
                     content,
                     confidence,
+                    tags,
+                    valid_from,
                 } => {
                     validate_scope(*scope_chat_id, source_chat_id)?;
                     let key = validate_key(memory_key)?;
@@ -181,18 +195,22 @@ impl PersonalMemoryStore {
                     if *confidence < min_confidence || !confidence.is_finite() {
                         continue;
                     }
+                    let tags = join_tags(tags);
+                    let valid_from = valid_from.as_deref().map(str::trim).filter(|v| !v.is_empty());
                     let result = sqlx::query(
                         r#"
                         INSERT INTO personal_memories (
                             user_id, scope_chat_id, memory_key, kind, content, confidence,
-                            source_chat_id, source_message_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            source_chat_id, source_message_id, tags, valid_from
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(user_id, scope_chat_id, memory_key) DO UPDATE SET
                             kind = excluded.kind,
                             content = excluded.content,
                             confidence = excluded.confidence,
                             source_chat_id = excluded.source_chat_id,
                             source_message_id = excluded.source_message_id,
+                            tags = excluded.tags,
+                            valid_from = excluded.valid_from,
                             updated_at = datetime('now')
                         "#,
                     )
@@ -204,6 +222,8 @@ impl PersonalMemoryStore {
                     .bind(confidence.clamp(0.0, 1.0))
                     .bind(source_chat_id)
                     .bind(source_message_id)
+                    .bind(tags)
+                    .bind(valid_from)
                     .execute(&mut *tx)
                     .await?;
                     affected += result.rows_affected();
@@ -233,6 +253,76 @@ impl PersonalMemoryStore {
         }
         tx.commit().await?;
         Ok(affected)
+    }
+
+    /// 读取用户的聚合画像 JSON（无则 None）。
+    pub async fn load_profile(&self, user_id: i64) -> Result<Option<String>> {
+        if user_id <= 0 {
+            return Ok(None);
+        }
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT profile_json FROM user_profiles WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(json,)| json))
+    }
+
+    /// 写入/更新用户的聚合画像 JSON（整体替换）。
+    pub async fn save_profile(
+        &self,
+        user_id: i64,
+        profile_json: &str,
+        source_chat_id: i64,
+    ) -> Result<()> {
+        if user_id <= 0 || profile_json.trim().is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO user_profiles (user_id, profile_json, source_chat_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                profile_json = excluded.profile_json,
+                source_chat_id = excluded.source_chat_id,
+                updated_at = datetime('now')
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_json)
+        .bind(source_chat_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// 把逗号分隔的标签串拆回 Vec（去空、去重、保序）。
+fn split_tags(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    raw.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .filter(|t| seen.insert(t.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 把标签 Vec 合成逗号分隔串；空则返回 None。
+fn join_tags(tags: &[String]) -> Option<String> {
+    let joined = tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
     }
 }
 
@@ -384,6 +474,8 @@ mod tests {
                         kind: "identity".into(),
                         content: "喜欢被称为阿七".into(),
                         confidence: 0.95,
+                        tags: Vec::new(),
+                        valid_from: None,
                     },
                     PersonalMemoryMutation::Upsert {
                         scope_chat_id: -10,
@@ -391,6 +483,8 @@ mod tests {
                         kind: "relationship".into(),
                         content: "在本群把周一称作副本重置日".into(),
                         confidence: 0.9,
+                        tags: Vec::new(),
+                        valid_from: None,
                     },
                 ],
                 0.8,
@@ -428,6 +522,8 @@ mod tests {
                         kind: "communication".into(),
                         content: content.into(),
                         confidence: 0.9,
+                        tags: Vec::new(),
+                        valid_from: None,
                     }],
                     0.8,
                     12,
@@ -450,6 +546,8 @@ mod tests {
                     kind: "identity".into(),
                     content: "API key 是 abc".into(),
                     confidence: 0.99,
+                    tags: Vec::new(),
+                    valid_from: None,
                 }],
                 0.8,
                 12,

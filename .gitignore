@@ -10,3 +10,12 @@
 /commands_hash
 /core
 /core.*
+
+# 本地备份文件
+*.bak-*
+*.bak-persona
+*.bak-merge-policy
+*.bak-golden
+*.bak-merge-history
+*.bak-recent-messages
+*.pre-remove-bak

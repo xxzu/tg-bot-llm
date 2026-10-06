@@ -17,8 +17,12 @@ mod tools;
 
 pub use history::{compress_history, HistoryProvider, HistorySearchQuery, HistorySearchResult};
 pub use invoker::{InvocationError, LlmRuntime};
-pub use memory::{PersonalMemoryContext, PersonalMemoryFact, PersonalMemoryProvider};
-pub use memory_extract::{MemoryExtraction, MemoryExtractionAction, MemoryExtractionScope};
+pub use memory::{
+    PersonalMemoryContext, PersonalMemoryFact, PersonalMemoryProvider, SelfMemoryFact,
+};
+pub use memory_extract::{
+    MemoryExtraction, MemoryExtractionAction, MemoryExtractionOutcome, MemoryExtractionScope,
+};
 pub(crate) use model_health::ModelHealthRegistry;
 pub use model_health::ModelHealthStatus;
 pub use model_selection::ModelSelector;
