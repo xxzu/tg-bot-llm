@@ -102,11 +102,18 @@ pub async fn describe_photo(
         .and_then(|photos| photos.last())
         .ok_or_else(|| anyhow!("消息不含图片"))?;
     let bytes = download_limited(bot, &photo.file.id, media_max_bytes).await?;
-    let prompt = msg
+    // 视觉路径不带 system prompt（vision_target 签名无 system 参数），
+    // 所以把语气约束拼进 user prompt，避免模型输出"简要描述/文字内容"这类报告体。
+    const VISION_STYLE: &str = "\n\n按你平时的语气回答，像跟群友说「你看这个」：口语化、短句。\
+不要写「简要描述」「文字内容」「图片内容」这类报告小标题，\
+不要用 Markdown 加粗、不要列项目符号，不要写总结。";
+    let base = msg
         .caption()
-        .filter(|caption| !caption.trim().is_empty())
-        .unwrap_or("请用中文简要描述并回答这张图片。");
-    llm.vision(Some(chat_id), prompt, &bytes, "image/jpeg", 60)
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+        .unwrap_or("看看这张图，说说是什么、有什么值得注意的。");
+    let prompt = format!("{base}{VISION_STYLE}");
+    llm.vision(Some(chat_id), &prompt, &bytes, "image/jpeg", 60)
         .await
         .map_err(Into::into)
 }

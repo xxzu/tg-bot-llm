@@ -31,11 +31,23 @@ pub fn split_for_stream(text: &str, threshold: usize) -> Vec<String> {
         let end = if hard_end == chars.len() {
             hard_end
         } else {
-            chars[start..hard_end]
+            let window = &chars[start..hard_end];
+            // 句末标点优先（多气泡更像人在打字），但要切过窗口一半才接受，
+            // 否则会碎成很短的一条；退化顺序：句末标点 → 换行 → 硬切。
+            let min_break = start + limit / 2;
+            window
                 .iter()
-                .rposition(|ch| *ch == '\n')
-                .filter(|offset| *offset > 0)
-                .map_or(hard_end, |offset| start + offset)
+                .rposition(|ch| matches!(ch, '。' | '！' | '？' | '；' | '…' | '!' | '?' | ';'))
+                .map(|offset| start + offset + 1)
+                .filter(|pos| *pos >= min_break)
+                .or_else(|| {
+                    window
+                        .iter()
+                        .rposition(|ch| *ch == '\n')
+                        .filter(|offset| *offset > 0)
+                        .map(|offset| start + offset)
+                })
+                .unwrap_or(hard_end)
         };
         let chunk: String = chars[start..end].iter().collect();
         if !chunk.trim().is_empty() {
