@@ -226,9 +226,9 @@ pub struct AgentModelConfig {
     pub upstream_id: String,
     #[serde(default)]
     pub label: String,
-    /// 是否支持视觉输入。普通聊天、流式输出和工具调用是所有聊天模型的统一能力，
-    /// 不再通过模型元数据逐项声明。
-    #[serde(default)]
+    /// 是否支持视觉输入。**默认 true**：所有模型默认视为可接受图片输入。
+    /// 个别确实不支持图片的模型（如纯代码模型）可显式写 `vision = false` 关闭。
+    #[serde(default = "default_true")]
     pub vision: bool,
 }
 

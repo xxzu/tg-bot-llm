@@ -78,8 +78,18 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
     let is_mention = mentions_bot(text.as_str(), &bot_username);
     let mut bot_turn: Option<BotConversationTurn> = None;
 
-    if msg.photo().is_some() {
-        let is_first_group_photo = if chat_type.is_group_like() {
+    // 被引用的图片：用户「回复一张图」提问时，图片在被回复的消息里，而不在 msg 里。
+    // 原实现只判断 msg.photo()，导致「引用的图」场景图片完全丢失（bot 只能答"看不到"）。
+    let quoted_photo = if msg.photo().is_none() {
+        msg.reply_to_message()
+            .filter(|reply| reply.photo().is_some())
+    } else {
+        None
+    };
+
+    if msg.photo().is_some() || quoted_photo.is_some() {
+        // 群首图审核只针对「直接发送」的图片；引用的图片跳过自动审核
+        let is_first_group_photo = if msg.photo().is_some() && chat_type.is_group_like() {
             match state
                 .media_learning
                 .claim_first_group_photo(chat_id, user_id)
@@ -152,14 +162,15 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                 Err(()) => return Ok(()),
             };
         apply_bot_follow_up_override(&mut media_ctx, media_bot_turn.as_ref());
-        if chat_type.is_group_like()
-            && state.pipeline.current_trigger_kind(&media_ctx) == rmiobot_core::TriggerKind::None
-        {
+        // 直接发图且未被唤醒 → 静默丢弃（原行为）。
+        // ⚠️「引用的图」不能这样丢弃：用户回复一张图提问时若在这里 return，
+        // 消息既没被理解、也没有任何回复，表现为「bot 完全卡住没响应」。
+        if msg.photo().is_some() {
             return Ok(());
         }
         match crate::media::describe_photo(
             &bot,
-            &msg,
+            quoted_photo.unwrap_or(&msg),
             state.config.agent.media_max_bytes,
             &state.llm,
             chat_id,

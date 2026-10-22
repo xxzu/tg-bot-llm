@@ -354,6 +354,10 @@ impl OpenAiClient {
         let encoded = base64::engine::general_purpose::STANDARD.encode(image);
         let body = serde_json::json!({
             "model": target.upstream_id,
+            // 必须显式给 max_tokens：deepseek 等模型是「推理模型」，
+            // 输出先进 reasoning_content 再出 content。预算太小会被推理吃光，
+            // 导致 content 为空（表现为「模型响应无效」）。
+            "max_tokens": 4096,
             "messages": [{
                 "role": "user",
                 "content": [
