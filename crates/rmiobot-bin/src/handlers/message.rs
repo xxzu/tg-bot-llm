@@ -15,6 +15,8 @@ use teloxide::types::{ChatMemberKind, FileId, Me, UserId};
 use tracing::{debug, info, warn};
 
 pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> ResponseResult<()> {
+    // 群消息随机点表情：后台 fire-and-forget，不影响主流程，失败静默。
+    crate::reaction::spawn_maybe_react(bot.clone(), state.config.clone(), &msg);
     let Some(user) = msg.from.clone() else {
         return Ok(());
     };

@@ -20,6 +20,7 @@ mod history;
 mod media;
 mod menu_session;
 mod present;
+mod reaction;
 mod rag;
 mod runtime;
 mod spam;

@@ -3,6 +3,7 @@
 mod model;
 
 pub use model::{
+    ReactionConfig,
     AgentConfig, AgentModelConfig, AgentProviderConfig, AgentToolsConfig, AppConfig,
     BayesSpamConfig, BotGuardConfig, HealthConfig, MlConfig, MlEmbeddingsConfig,
     MlFollowUpJudgeConfig, MlStickerEmbeddingsConfig, PerformanceConfig, PersonalMemoryConfig,

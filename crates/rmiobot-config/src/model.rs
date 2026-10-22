@@ -23,6 +23,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub performance: PerformanceConfig,
     #[serde(default)]
+    pub reaction: ReactionConfig,
+    #[serde(default)]
     pub bayes_spam: BayesSpamConfig,
     #[serde(default)]
     pub bot_guard: BotGuardConfig,
@@ -572,6 +574,49 @@ impl Default for MlFollowUpJudgeConfig {
             max_tokens: default_judge_max_tokens(),
             timeout_ms: default_judge_timeout_ms(),
             fail_open: true,
+        }
+    }
+}
+
+/// 群消息随机表情回应。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ReactionConfig {
+    /// 总开关。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 单条群消息被点表情的概率（0.0 - 1.0）。
+    #[serde(default = "default_reaction_probability")]
+    pub probability: f64,
+    /// 候选表情（必须是 Telegram 支持的标准 reaction emoji）。
+    #[serde(default = "default_reaction_emoji")]
+    pub emoji: Vec<String>,
+    /// 同一个群两次点表情的最小间隔（秒）。
+    #[serde(default = "default_reaction_cooldown")]
+    pub cooldown_sec: u64,
+}
+
+fn default_reaction_probability() -> f64 {
+    0.12
+}
+
+fn default_reaction_emoji() -> Vec<String> {
+    ["👍", "😂", "🤔", "👀", "🔥", "💯", "😅", "🤣"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn default_reaction_cooldown() -> u64 {
+    60
+}
+
+impl Default for ReactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            probability: default_reaction_probability(),
+            emoji: default_reaction_emoji(),
+            cooldown_sec: default_reaction_cooldown(),
         }
     }
 }
