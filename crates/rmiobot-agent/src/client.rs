@@ -223,12 +223,17 @@ impl OpenAiClient {
         }
 
         let url = format!("{}/chat/completions", provider.url.trim_end_matches('/'));
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": target.upstream_id,
             "messages": req.build_messages(),
             "stream": false,
             "max_tokens": self.agent.max_output_tokens.max(1),
         });
+        // 与工具模式（tool_loop）保持一致：配置了 temperature 就带上，
+        // 保证「人设回放测试」重放时的采样参数和线上一致。
+        if let Some(temperature) = self.agent.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
         let request = apply_provider_auth(self.http.post(url), &provider.api_key)
             .json(&body)
             .send();

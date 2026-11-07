@@ -9,6 +9,11 @@ authors.workspace = true
 name = "rmiobot"
 path = "src/main.rs"
 
+# 开发工具：人设回放测试（只读 DB，不参与 bot 运行时）
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
