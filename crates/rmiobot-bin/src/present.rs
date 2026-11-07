@@ -297,6 +297,11 @@ pub async fn send_pipeline_reply(
     if reply.trim().is_empty() {
         return Ok(DeliveryReceipt::default());
     }
+    // 回声治理：单字/纯语气词回复没有信息量，且会强化模型的复用习惯，直接不发。
+    if is_low_content_reply(reply) {
+        tracing::debug!(target: "rmiobot::present", reply = %reply, "skipped low-content reply");
+        return Ok(DeliveryReceipt::default());
+    }
 
     if delivery_mode == ReplyDeliveryMode::Stream {
         return send_stream_reply(bot, chat_id, reply_to, reply, perf).await;
@@ -635,5 +640,57 @@ mod tests {
         assert_eq!(typing_interval(0.0), Duration::from_secs(1));
         assert_eq!(typing_interval(4.0), Duration::from_secs(4));
         assert_eq!(typing_interval(99.0), Duration::from_secs_f64(4.5));
+    }
+}
+
+
+/// 回声治理：判断回复是不是没有信息量的单字/语气词。
+/// 这类回复既没内容，也会让模型在时间线里学到"这样回就行"，越学越僵。
+/// 注意：有意义的单字（是/对/不/好/行…）要放行。
+fn is_low_content_reply(reply: &str) -> bool {
+    const FILLERS: &[&str] = &[
+        "草", "6", "乐", "典", "绷", "哈", "哈哈", "哈哈哈", "哈哈哈哈", "hhhh",
+        "嗯", "哦", "额", "啊", "呃", "嘿", "嘻", "呵", "晕", "服", "emmm",
+        "确实", "绝了", "难绷", "蚌埠住了", "笑死", "好家伙", "有点东西", "泪目",
+    ];
+    const MEANINGFUL: &[&str] = &[
+        "是", "对", "不", "好", "行", "有", "没", "能", "会", "要", "别", "等", "看",
+    ];
+    const PUNCT: &str = "，。！？、～~…, .!?：:；;\"'“”‘’()（）";
+
+    let core: String = reply.chars().filter(|c| !PUNCT.contains(*c)).collect();
+    let core = core.trim();
+    if core.is_empty() {
+        return true;
+    }
+    if FILLERS.iter().any(|f| f.eq_ignore_ascii_case(core)) {
+        return true;
+    }
+    if core.chars().count() == 1 && !MEANINGFUL.contains(&core) {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod low_content_tests {
+    use super::is_low_content_reply;
+
+    #[test]
+    fn filters_fillers() {
+        for s in ["草", "6", "乐", "典", "绷", "哈哈", "哈哈哈", "草。", "确实", "笑死", "嗯。"] {
+            assert!(is_low_content_reply(s), "应过滤: {s}");
+        }
+    }
+
+    #[test]
+    fn keeps_meaningful() {
+        for s in [
+            "是", "对", "不行", "好", "可以",
+            "这图是个新闻截图，讲的是广东一位93岁老人补缴社保",
+            "list 能改，tuple 不能改",
+        ] {
+            assert!(!is_low_content_reply(s), "应保留: {s}");
+        }
     }
 }
