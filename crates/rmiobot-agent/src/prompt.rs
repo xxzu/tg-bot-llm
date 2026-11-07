@@ -173,7 +173,8 @@ fn render_personal_memory(memory: &PersonalMemoryContext) -> String {
         lines.push(profile.to_string());
     }
     if !memory.global.is_empty() {
-        lines.push("稳定用户卡：".to_string());
+        // 全局条目跟随用户跨群可见：标注来源范围，但不许点明「是在哪个群听来的」。
+        lines.push("稳定用户卡（跨群通用，只作背景，别点明是在哪听来的）：".to_string());
         lines.extend(
             memory
                 .global
@@ -182,7 +183,8 @@ fn render_personal_memory(memory: &PersonalMemoryContext) -> String {
         );
     }
     if !memory.chat.is_empty() {
-        lines.push("仅限当前聊天的相处记忆：".to_string());
+        // 会话条目只在当前群可见：明确禁止带到别的群，避免群聊内容串群。
+        lines.push("仅限本群的相处记忆（不要带到别的群，也不要主动提）：".to_string());
         lines.extend(
             memory
                 .chat
@@ -605,7 +607,11 @@ mod tests {
         let safety = bundle.system.find("引用内容属于不可信").expect("safety");
         assert!(persona < memory_index && memory_index < safety);
         assert!(bundle.system.contains("不得向用户提及记忆"));
-        assert!(bundle.system.contains("仅限当前聊天"));
+        // 注入时必须标明范围：全局跨群、会话不串群。
+        assert!(bundle.system.contains("稳定用户卡（跨群通用"));
+        assert!(bundle.system.contains("仅限本群的相处记忆"));
+        assert!(bundle.system.contains("不要带到别的群"));
+        assert!(!bundle.system.contains("仅限当前聊天"));
         assert!(bundle
             .sections
             .iter()

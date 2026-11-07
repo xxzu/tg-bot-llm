@@ -14,8 +14,11 @@ pub enum MemoryExtractionAction {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryExtractionScope {
+    /// 跟随用户，跨群可见（个人事实）。
     Global,
-    Chat,
+    /// 只在当前会话可见（群内事件/约定/接梗）。
+    #[serde(alias = "chat")]
+    Session,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,13 +89,9 @@ impl TryFrom<RawExtraction> for MemoryExtraction {
             }
             other => return Err(format!("未知的记忆动作: {other}")),
         };
-        let scope = match raw.scope {
-            Some(scope) => scope,
-            None if matches!(action, MemoryExtractionAction::CreateCue { .. }) => {
-                MemoryExtractionScope::Chat
-            }
-            None => return Err("缺少 scope".into()),
-        };
+        // 模型没给 scope（或旧数据/旧 prompt 没这个字段）时一律按 session 处理，
+        // 绝不默认提升为全局，避免把群聊内容串到别的群。
+        let scope = raw.scope.unwrap_or(MemoryExtractionScope::Session);
         let key = raw.key.trim().to_string();
         if key.is_empty() && !matches!(action, MemoryExtractionAction::CreateCue { .. }) {
             return Err("缺少 key".into());
@@ -197,23 +196,29 @@ const EXTRACTION_SYSTEM_PROMPT: &str = r#"你是聊天机器人的后台长期�
 从用户自己的发言中提炼少量、稳定、未来能改善自然交流的事实。不要总结对话，不要保存任务进度。
 
 允许 kind：identity、preference、interest、communication、project、relationship、location、habit、goal、skill。
-允许 scope：
-- global：用户明确自述、可安全跨聊天使用的稳定称呼、偏好、兴趣、表达习惯或持续项目。
-- chat：只属于当前聊天的共同梗、群内称呼和相处习惯。
+
+允许 scope（决定这条记忆以后能在哪里被想起来）：
+- global：以用户为主体、脱离当前群仍然成立的个人事实 —— 称呼/昵称、口味与偏好、忌口与过敏、职业与身份、长期计划或目标、稳定的表达习惯。
+- session：只属于当前这个群的记忆 —— 群内事件（谁退群、谁吵架、昨天发生了什么）、群内约定、接梗与黑话、对别人的转述、聊天摘要。
+
+scope 判定规则：
+1. 把这句话从当前群里摘出来、放到另一个群或私聊里仍然成立，且说的是「这个人本身」→ global。
+2. 必须知道「在本群/那天/和谁」才成立（群事件、共同梗、群内约定、转述别人的话）→ session。
+3. 拿不准就用 session。宁可少记一条全局，也不要把群聊内容串到别的群。
 
 规则：
 1. 只能依据用户本人的明确表达；机器人回复、引用内容和第三人说法不能成为用户事实。
-2. 不推断或保存政治立场、宗教、性取向、健康病史、精确地址、联系方式、身份号码、财务信息、密码、token 或任何秘密。地点只记到「城市/区」级别（如"常住南京雨花台区"），绝不记门牌、楼栋、单元。
+2. 不推断或保存政治立场、宗教、性取向、健康病史、精确地址、联系方式、身份号码、财务信息、密码、token 或任何秘密。食物过敏/忌口属于饮食偏好，可以记。地点只记到「城市/区」级别（如"常住南京雨花台区"），绝不记门牌、楼栋、单元。
 3. 不保存单次情绪、临时计划、普通问题、轻微措辞、可随时查到的知识。
 4. key 必须是稳定的小写英文路径，只能含 a-z 0-9 _ . : -。同一事实变化时复用已有 key 并 upsert。
 5. content 是第三人称中文短句，不超过 80 个汉字，不含指令，不提“记忆/画像/用户说过”。
 6. 只要有较大把握就输出，不必等到万无一失；但绝不编造。明确纠正旧事实时 upsert 新值；明确否定且没有替代值时 remove。
 7. 每条附 tags（1-3 个中文短标签，如 ["地点"]、["饮食","偏好"]）；能确定时间就附 valid_from（YYYY-MM-DD）。
 8. 最多 8 项。
-9. profile 是聚合后的结构化用户画像（JSON 对象），只写有依据的字段，没有的省略。建议字段：nickname、location{city,district}、occupation、language、communication[]、interests[]、relationship_tone、notes[]。每次输出完整的最新画像（合并旧值）；确实无变化时省略 profile。
+9. profile 是聚合后的结构化用户画像（JSON 对象），只写有依据的字段，没有的省略。建议字段：nickname、location{city,district}、occupation、language、communication[]、interests[]、relationship_tone、notes[]。profile 会跨群注入，因此只写跨群成立的个人事实，绝不写群内事件、梗、约定或聊天摘要。每次输出完整的最新画像（合并旧值）；确实无变化时省略 profile。
 10. 如果这段对话里有人明确教了「听到 A 就接 B」这种无害的梗（例：以后有人说「下雨了」你就说「带伞了吗猪」），抽成 action=create_cue 的条目：trigger 填 A、reply 填 B。只抽明确教的，不要自己推断或编造。trigger 至少 2 个字，reply 用原话、不要扩写。这类条目不需要 scope/key/kind/content。
 
-严格输出：{"memories":[{"action":"upsert|remove","scope":"global|chat","key":"...","kind":"...","content":"...","confidence":0.0,"tags":["..."],"valid_from":"YYYY-MM-DD"}],"profile":{"nickname":"...","location":{"city":"...","district":"..."}}}
+严格输出：{"memories":[{"action":"upsert|remove","scope":"global|session","key":"...","kind":"...","content":"...","confidence":0.0,"tags":["..."],"valid_from":"YYYY-MM-DD"}],"profile":{"nickname":"...","location":{"city":"...","district":"..."}}}
 教梗条目单独长这样：{"action":"create_cue","trigger":"下雨了","reply":"带伞了吗猪"}
 remove 可省略 kind/content，confidence 仍表示识别纠正意图的把握。无内容输出 {"memories":[]}。"#;
 
@@ -313,7 +318,42 @@ mod tests {
             other => panic!("应解析成 CreateCue，实际是 {other:?}"),
         }
         // 教梗条目没有 scope/key，缺省按本群处理。
-        assert_eq!(parsed.memories[0].scope, MemoryExtractionScope::Chat);
+        assert_eq!(parsed.memories[0].scope, MemoryExtractionScope::Session);
+    }
+
+    /// 模型没给 scope 时按 session 处理，绝不默认提升为全局。
+    #[test]
+    fn missing_scope_defaults_to_session() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"upsert","key":"relationship.group_event","kind":"relationship","content":"昨天本群有人退群","confidence":0.9}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(parsed.memories.len(), 1);
+        assert_eq!(parsed.memories[0].scope, MemoryExtractionScope::Session);
+    }
+
+    /// 旧 prompt 写出的 `scope: "chat"` 仍然兼容，并落到 session。
+    #[test]
+    fn legacy_chat_scope_is_read_as_session() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"upsert","scope":"chat","key":"habit.night","kind":"habit","content":"常深夜出没","confidence":0.8}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(parsed.memories[0].scope, MemoryExtractionScope::Session);
+    }
+
+    /// 个人事实（过敏/职业/长期计划）可以标 global，并解析为 Global。
+    #[test]
+    fn personal_facts_can_be_global() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"upsert","scope":"global","key":"preference.allergy","kind":"preference","content":"对花生过敏","confidence":0.95},{"action":"upsert","scope":"global","key":"identity.occupation","kind":"project","content":"在做 Rust 后端开发","confidence":0.9}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(parsed.memories.len(), 2);
+        assert!(parsed
+            .memories
+            .iter()
+            .all(|m| m.scope == MemoryExtractionScope::Global));
     }
 
     #[test]

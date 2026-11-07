@@ -33,8 +33,8 @@ pub use media_learning::{LearnedSticker, MediaLearningStore, StickerLearningCand
 pub use message_cache::{CachedMessage, KnownGroupMember, MessageCacheStore};
 pub use moderation_records::{ActiveBan, IgnoredUser, ModerationRecordsRepo, ViolationStats};
 pub use personal_memory::{
-    PersonalMemoryEntry, PersonalMemoryMutation, PersonalMemorySnapshot, PersonalMemoryStore,
-    GLOBAL_MEMORY_SCOPE,
+    ForgetReport, MemoryScope, PersonalMemoryEntry, PersonalMemoryListItem, PersonalMemoryListing,
+    PersonalMemoryMutation, PersonalMemorySnapshot, PersonalMemoryStore, GLOBAL_MEMORY_SCOPE,
 };
 pub use pool::{connect_all, connect_bayes, connect_main, StoragePools};
 pub use rag_store::{

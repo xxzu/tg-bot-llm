@@ -4,9 +4,51 @@ use std::collections::HashSet;
 
 pub const GLOBAL_MEMORY_SCOPE: i64 = 0;
 
+/// 记忆的可见范围。
+///
+/// - `Global`：以用户为主体、脱离原群仍成立的个人事实，跟随 `user_id` 跨群可见；
+/// - `Session`：群内事件、约定、接梗、转述与聊天摘要，只在写入时的 `chat_id` 可见。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryScope {
+    Global,
+    Session,
+}
+
+impl MemoryScope {
+    /// 存库字面量。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryScope::Global => "global",
+            MemoryScope::Session => "session",
+        }
+    }
+
+    /// 由「显式 scope 列 + scope_chat_id」推出有效范围。
+    ///
+    /// 旧数据没有 scope 列（`None`）时按 `scope_chat_id` 推导：0 是历史全局行，
+    /// 其余一律视为 `Session`（绝不自动提升为全局，避免群聊内容串到别的群）。
+    pub fn from_parts(raw: Option<&str>, scope_chat_id: i64) -> Self {
+        match raw.map(str::trim) {
+            Some("global") => MemoryScope::Global,
+            Some("session") => MemoryScope::Session,
+            _ if scope_chat_id == GLOBAL_MEMORY_SCOPE => MemoryScope::Global,
+            _ => MemoryScope::Session,
+        }
+    }
+
+    /// 写入时使用的 scope_chat_id：全局统一落在哨兵 0，会话落在当前 chat。
+    pub fn scope_chat_id(self, chat_id: i64) -> i64 {
+        match self {
+            MemoryScope::Global => GLOBAL_MEMORY_SCOPE,
+            MemoryScope::Session => chat_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersonalMemoryEntry {
     pub scope_chat_id: i64,
+    pub scope: MemoryScope,
     pub memory_key: String,
     pub kind: String,
     pub content: String,
@@ -21,6 +63,37 @@ pub struct PersonalMemoryEntry {
 pub struct PersonalMemorySnapshot {
     pub global: Vec<PersonalMemoryEntry>,
     pub chat: Vec<PersonalMemoryEntry>,
+}
+
+/// `/记忆` 列表项：带范围与更新时间，便于用户自己核对。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonalMemoryListItem {
+    pub scope: MemoryScope,
+    pub memory_key: String,
+    pub kind: String,
+    pub content: String,
+    pub confidence: f64,
+    pub updated_at: String,
+}
+
+/// 用户自己的记忆清单（全局 + 当前会话）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PersonalMemoryListing {
+    pub global: Vec<PersonalMemoryListItem>,
+    pub session: Vec<PersonalMemoryListItem>,
+}
+
+/// `/忘记` 的删除结果，按范围分开计数，便于回执说明。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForgetReport {
+    pub global_removed: u64,
+    pub session_removed: u64,
+}
+
+impl ForgetReport {
+    pub fn total(&self) -> u64 {
+        self.global_removed + self.session_removed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,9 +156,9 @@ impl PersonalMemoryStore {
         min_confidence: f64,
         limit: u32,
     ) -> Result<Vec<PersonalMemoryEntry>> {
-        let rows = sqlx::query_as::<_, (i64, String, String, String, f64, Option<String>, Option<String>)>(
+        let rows = sqlx::query_as::<_, (i64, Option<String>, String, String, String, f64, Option<String>, Option<String>)>(
             r#"
-            SELECT scope_chat_id, memory_key, kind, content, confidence, tags, valid_from
+            SELECT scope_chat_id, scope, memory_key, kind, content, confidence, tags, valid_from
             FROM personal_memories
             WHERE user_id = ? AND scope_chat_id = ? AND confidence >= ?
             ORDER BY confidence DESC, updated_at DESC, id DESC
@@ -101,9 +174,19 @@ impl PersonalMemoryStore {
         Ok(rows
             .into_iter()
             .map(
-                |(scope_chat_id, memory_key, kind, content, confidence, tags, valid_from)| {
+                |(
+                    scope_chat_id,
+                    scope,
+                    memory_key,
+                    kind,
+                    content,
+                    confidence,
+                    tags,
+                    valid_from,
+                )| {
                     PersonalMemoryEntry {
                         scope_chat_id,
+                        scope: MemoryScope::from_parts(scope.as_deref(), scope_chat_id),
                         memory_key,
                         kind,
                         content,
@@ -114,6 +197,113 @@ impl PersonalMemoryStore {
                 },
             )
             .collect())
+    }
+
+    /// 用户自己的记忆清单：全局条目（跨群）+ 当前会话条目，带更新时间。
+    ///
+    /// 与 `snapshot` 不同，这里不做置信度过滤、也不做字符预算裁剪 —— 用户要看到自己的全部条目
+    /// 才能判断哪条该 `/忘记`。
+    pub async fn list_for_user(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        limit: u32,
+    ) -> Result<PersonalMemoryListing> {
+        if user_id <= 0 {
+            return Ok(PersonalMemoryListing::default());
+        }
+        let global = self
+            .list_scope(user_id, GLOBAL_MEMORY_SCOPE, limit)
+            .await?;
+        let session = self.list_scope(user_id, chat_id, limit).await?;
+        Ok(PersonalMemoryListing { global, session })
+    }
+
+    async fn list_scope(
+        &self,
+        user_id: i64,
+        scope_chat_id: i64,
+        limit: u32,
+    ) -> Result<Vec<PersonalMemoryListItem>> {
+        let rows = sqlx::query_as::<_, (Option<String>, String, String, String, f64, String)>(
+            r#"
+            SELECT scope, memory_key, kind, content, confidence, updated_at
+            FROM personal_memories
+            WHERE user_id = ? AND scope_chat_id = ?
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(user_id)
+        .bind(scope_chat_id)
+        .bind(limit.max(1) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(scope, memory_key, kind, content, confidence, updated_at)| {
+                    PersonalMemoryListItem {
+                        scope: MemoryScope::from_parts(scope.as_deref(), scope_chat_id),
+                        memory_key,
+                        kind,
+                        content,
+                        confidence,
+                        updated_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// `/忘记 <关键词>`：删除该用户自己的、内容命中关键词的全局条目 + 当前会话条目。
+    ///
+    /// 只碰 `scope_chat_id IN (0, chat_id)`，永远不会删除别的群或别的用户的记忆。
+    /// 返回按范围分开的删除条数。
+    pub async fn forget_matching(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        keyword: &str,
+    ) -> Result<ForgetReport> {
+        let keyword = keyword.trim();
+        if user_id <= 0 || keyword.is_empty() {
+            return Ok(ForgetReport::default());
+        }
+        if keyword.chars().count() > 32 {
+            return Err(anyhow!("关键词过长"));
+        }
+        let mut tx = self.pool.begin().await?;
+        // instr() 而非 LIKE：关键词里的 % / _ 不必转义，中文也不需要分词。
+        let global = sqlx::query(
+            "DELETE FROM personal_memories \
+             WHERE user_id = ? AND scope_chat_id = ? AND instr(content, ?) > 0",
+        )
+        .bind(user_id)
+        .bind(GLOBAL_MEMORY_SCOPE)
+        .bind(keyword)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let session = if chat_id == GLOBAL_MEMORY_SCOPE {
+            0
+        } else {
+            sqlx::query(
+                "DELETE FROM personal_memories \
+                 WHERE user_id = ? AND scope_chat_id = ? AND instr(content, ?) > 0",
+            )
+            .bind(user_id)
+            .bind(chat_id)
+            .bind(keyword)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
+        tx.commit().await?;
+        Ok(ForgetReport {
+            global_removed: global,
+            session_removed: session,
+        })
     }
 
     /// 为每个 chat + user 累计有效交互；达到间隔或命中高信号时原子认领一次后台提炼。
@@ -197,13 +387,16 @@ impl PersonalMemoryStore {
                     }
                     let tags = join_tags(tags);
                     let valid_from = valid_from.as_deref().map(str::trim).filter(|v| !v.is_empty());
+                    // scope 列由 scope_chat_id 推导，写入时与检索口径保持一致（0 = 全局）。
+                    let scope = MemoryScope::from_parts(None, *scope_chat_id).as_str();
                     let result = sqlx::query(
                         r#"
                         INSERT INTO personal_memories (
-                            user_id, scope_chat_id, memory_key, kind, content, confidence,
+                            user_id, scope_chat_id, scope, memory_key, kind, content, confidence,
                             source_chat_id, source_message_id, tags, valid_from
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(user_id, scope_chat_id, memory_key) DO UPDATE SET
+                            scope = excluded.scope,
                             kind = excluded.kind,
                             content = excluded.content,
                             confidence = excluded.confidence,
@@ -216,6 +409,7 @@ impl PersonalMemoryStore {
                     )
                     .bind(user_id)
                     .bind(scope_chat_id)
+                    .bind(scope)
                     .bind(key)
                     .bind(kind)
                     .bind(content)
@@ -378,7 +572,16 @@ fn validate_kind(value: &str) -> Result<&str> {
     let value = value.trim();
     if matches!(
         value,
-        "identity" | "preference" | "interest" | "communication" | "project" | "relationship"
+        "identity"
+            | "preference"
+            | "interest"
+            | "communication"
+            | "project"
+            | "relationship"
+            | "location"
+            | "habit"
+            | "goal"
+            | "skill"
     ) {
         Ok(value)
     } else {
@@ -568,5 +771,273 @@ mod tests {
             .claim_review(1, -3, 5, false)
             .await
             .expect("other chat"));
+    }
+
+    fn upsert(scope_chat_id: i64, key: &str, kind: &str, content: &str) -> PersonalMemoryMutation {
+        PersonalMemoryMutation::Upsert {
+            scope_chat_id,
+            memory_key: key.into(),
+            kind: kind.into(),
+            content: content.into(),
+            confidence: 0.9,
+            tags: Vec::new(),
+            valid_from: None,
+        }
+    }
+
+    /// 全局条目（个人事实）在另一个群里依然可见，并带上 global 范围。
+    #[tokio::test]
+    async fn global_fact_is_visible_from_another_chat() {
+        let store = store("personal_memory_global_cross_chat").await;
+        store
+            .apply_mutations(
+                42,
+                -100,
+                1,
+                &[upsert(0, "preference.allergy", "preference", "对花生过敏")],
+                0.8,
+                12,
+            )
+            .await
+            .expect("apply");
+
+        let other = store.snapshot(42, -200, 0.8, 12).await.expect("snapshot");
+        assert_eq!(other.global.len(), 1, "全局条目必须跨群可见");
+        assert_eq!(other.global[0].content, "对花生过敏");
+        assert_eq!(other.global[0].scope, MemoryScope::Global);
+        assert!(other.chat.is_empty());
+
+        // 别的用户看不到这条。
+        assert!(store
+            .snapshot(43, -200, 0.8, 12)
+            .await
+            .expect("other user")
+            .global
+            .is_empty());
+    }
+
+    /// 本群事件（session 条目）在别的群里不可见。
+    #[tokio::test]
+    async fn session_fact_does_not_leak_to_another_chat() {
+        let store = store("personal_memory_session_isolation").await;
+        store
+            .apply_mutations(
+                42,
+                -100,
+                1,
+                &[upsert(
+                    -100,
+                    "relationship.group_event",
+                    "relationship",
+                    "昨天本群有人退群",
+                )],
+                0.8,
+                12,
+            )
+            .await
+            .expect("apply");
+
+        let same = store.snapshot(42, -100, 0.8, 12).await.expect("same chat");
+        assert_eq!(same.chat.len(), 1);
+        assert_eq!(same.chat[0].scope, MemoryScope::Session);
+        assert!(same.global.is_empty());
+
+        let other = store.snapshot(42, -200, 0.8, 12).await.expect("other chat");
+        assert!(other.chat.is_empty(), "session 条目不得跨群串");
+        assert!(other.global.is_empty());
+        assert!(store
+            .list_for_user(42, -200, 20)
+            .await
+            .expect("listing")
+            .session
+            .is_empty());
+    }
+
+    /// 旧数据没有 scope 列：非 0 的 scope_chat_id 一律按 session 处理，不自动提升为全局。
+    #[tokio::test]
+    async fn legacy_rows_without_scope_default_to_session() {
+        let store = store("personal_memory_legacy_scope").await;
+        sqlx::query(
+            r#"
+            INSERT INTO personal_memories (
+                user_id, scope_chat_id, memory_key, kind, content, confidence,
+                source_chat_id, source_message_id, scope
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            "#,
+        )
+        .bind(42_i64)
+        .bind(-100_i64)
+        .bind("habit.legacy")
+        .bind("habit")
+        .bind("习惯在群里半夜冒泡")
+        .bind(0.9_f64)
+        .bind(-100_i64)
+        .bind(1_i32)
+        .execute(&store.pool)
+        .await
+        .expect("insert legacy row");
+
+        let same = store.snapshot(42, -100, 0.8, 12).await.expect("same chat");
+        assert_eq!(same.chat.len(), 1);
+        assert_eq!(
+            same.chat[0].scope,
+            MemoryScope::Session,
+            "缺省 scope 必须视为 session"
+        );
+        let other = store.snapshot(42, -200, 0.8, 12).await.expect("other chat");
+        assert!(other.chat.is_empty());
+        assert!(other.global.is_empty(), "旧数据不得被自动提升为全局");
+    }
+
+    /// `/记忆` 清单按范围分开，并带更新时间。
+    #[tokio::test]
+    async fn listing_separates_global_and_session_with_dates() {
+        let store = store("personal_memory_listing").await;
+        store
+            .apply_mutations(
+                42,
+                -100,
+                1,
+                &[
+                    upsert(0, "identity.nickname", "identity", "称呼他阿七"),
+                    upsert(-100, "relationship.joke", "relationship", "本群把周一叫重置日"),
+                ],
+                0.8,
+                12,
+            )
+            .await
+            .expect("apply");
+
+        let listing = store.list_for_user(42, -100, 20).await.expect("listing");
+        assert_eq!(listing.global.len(), 1);
+        assert_eq!(listing.global[0].scope, MemoryScope::Global);
+        assert_eq!(listing.global[0].kind, "identity");
+        assert!(!listing.global[0].updated_at.is_empty());
+        assert_eq!(listing.session.len(), 1);
+        assert_eq!(listing.session[0].scope, MemoryScope::Session);
+
+        // 换一个群：只剩全局条目。
+        let other = store.list_for_user(42, -200, 20).await.expect("listing");
+        assert_eq!(other.global.len(), 1);
+        assert!(other.session.is_empty());
+    }
+
+    /// `/忘记` 只删自己的、命中关键词的全局 + 本群条目；别的群和别的用户不受影响。
+    #[tokio::test]
+    async fn forget_matching_removes_only_own_global_and_current_session() {
+        let store = store("personal_memory_forget").await;
+        store
+            .apply_mutations(
+                42,
+                -100,
+                1,
+                &[
+                    upsert(0, "preference.allergy", "preference", "对花生过敏"),
+                    upsert(-100, "relationship.allergy_joke", "relationship", "本群笑他过敏"),
+                    upsert(0, "identity.nickname", "identity", "称呼他阿七"),
+                ],
+                0.8,
+                12,
+            )
+            .await
+            .expect("apply");
+        store
+            .apply_mutations(
+                42,
+                -200,
+                1,
+                &[upsert(-200, "habit.other_group", "habit", "别的群说他过敏")],
+                0.8,
+                12,
+            )
+            .await
+            .expect("other chat");
+        store
+            .apply_mutations(
+                43,
+                -100,
+                1,
+                &[upsert(0, "preference.allergy", "preference", "对花生过敏")],
+                0.8,
+                12,
+            )
+            .await
+            .expect("other user");
+
+        let report = store
+            .forget_matching(42, -100, "过敏")
+            .await
+            .expect("forget");
+        assert_eq!(report.global_removed, 1);
+        assert_eq!(report.session_removed, 1);
+        assert_eq!(report.total(), 2);
+
+        // 本群与全局里只留下昵称那条。
+        let listing = store.list_for_user(42, -100, 20).await.expect("listing");
+        assert_eq!(listing.global.len(), 1);
+        assert!(listing.global[0].content.contains("阿七"));
+        assert!(listing.session.is_empty());
+        // 别的群的条目没有被删。
+        assert_eq!(
+            store
+                .list_for_user(42, -200, 20)
+                .await
+                .expect("other chat")
+                .session
+                .len(),
+            1
+        );
+        // 别的用户的同名条目没有被删。
+        assert_eq!(
+            store
+                .list_for_user(43, -100, 20)
+                .await
+                .expect("other user")
+                .global
+                .len(),
+            1
+        );
+    }
+
+    /// 提炼 prompt 允许的 10 种 kind 都必须能落库（此前 location/habit/goal/skill 会被拒）。
+    #[tokio::test]
+    async fn every_extraction_kind_is_accepted() {
+        let store = store("personal_memory_kinds").await;
+        for (index, kind) in [
+            "identity",
+            "preference",
+            "interest",
+            "communication",
+            "project",
+            "relationship",
+            "location",
+            "habit",
+            "goal",
+            "skill",
+        ]
+        .iter()
+        .enumerate()
+        {
+            store
+                .apply_mutations(
+                    42,
+                    -100,
+                    1,
+                    &[upsert(0, &format!("kind.test{index}"), kind, "一条测试事实")],
+                    0.8,
+                    12,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("kind {kind} 应被接受: {error}"));
+        }
+        assert_eq!(
+            store
+                .snapshot(42, -100, 0.8, 20)
+                .await
+                .expect("snapshot")
+                .global
+                .len(),
+            10
+        );
     }
 }

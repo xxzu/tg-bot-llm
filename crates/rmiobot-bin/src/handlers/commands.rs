@@ -156,6 +156,8 @@ pub async fn handle_command(bot: Bot, msg: Message, state: AppState) -> Response
             /models — 查看可选模型\n\
             /model <模型ID> — 切换当前会话模型\n\
             /prompt [人设|reset] — 查看或设置本群人设\n\
+            /记忆 — 查看关于你的全局记忆与本群记忆\n\
+            /忘记 <关键词> — 删除你自己的相关记忆\n\
             /markspam — 回复广告消息并标记为 spam 训练\n\
             /markham — 回复正常消息训练，或纠正广告记录\n\
             /allowbot /unallowbot /listbots — 机器人白名单管理（仅群管理员）",
@@ -202,6 +204,17 @@ pub async fn handle_command(bot: Bot, msg: Message, state: AppState) -> Response
 
     if command == "/清梗" {
         handle_cue_clear(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    // 全局用户记忆：个人事实跨群可见，群内事件留在本会话。
+    if command == "/记忆" {
+        handle_memory_list(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if command == "/忘记" {
+        handle_memory_forget(&bot, &msg, &state).await?;
         return Ok(());
     }
 
@@ -341,7 +354,8 @@ fn group_help_text() -> &'static str {
      • /allowbot /unallowbot /listbots — 机器人白名单\n\
      • /接梗 触发语 → 接法 — 教我一个梗（本群生效一年）\n\
      • /接梗列表 /删梗 <id> /清梗 — 管理本群接梗\n\n\
-     时长支持 30s、10m、2h、1d；群管命令也可附带数字 user_id。\
+     所有人可用：/记忆 查看自己的记忆，/忘记 <关键词> 删除相关条目。\n\n\
+     时长支持 30s、10m、2h、1d；群管命令也可附带数字 user_id。\n\
      机器人需要群管理员以及删除消息、封禁用户权限。"
 }
 
@@ -1111,6 +1125,170 @@ async fn handle_cue_clear(bot: &Bot, msg: &Message, state: &AppState) -> Respons
     Ok(())
 }
 
+/// `/记忆` 单次展示的每个范围条数上限（避免回执超过 Telegram 4096 字符）。
+const MEMORY_LIST_LIMIT: u32 = 20;
+/// 回执字符上限，留出 Telegram 的余量。
+const MEMORY_REPLY_MAX_CHARS: usize = 3500;
+
+/// `/记忆`：列出「关于你的全局记忆」（跨群）+「本群记忆」，标明范围与日期。
+async fn handle_memory_list(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    let Some(user_id) = msg.from.as_ref().map(|user| user.id.0 as i64) else {
+        bot.send_message(msg.chat.id, "⚠️ 无法识别你的身份，请稍后再试。")
+            .await?;
+        return Ok(());
+    };
+    match state
+        .personal_memories
+        .list_for_user(user_id, msg.chat.id.0, MEMORY_LIST_LIMIT)
+        .await
+    {
+        Ok(listing) => {
+            let reply = render_memory_listing(&listing, msg.chat.is_private());
+            bot.send_message(msg.chat.id, reply).await?;
+        }
+        Err(error) => {
+            warn!(?error, user_id, chat_id = msg.chat.id.0, "查询记忆清单失败");
+            bot.send_message(msg.chat.id, "⚠️ 记忆查询失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/忘记 <关键词>`：删除自己命中的全局条目 + 本群条目（别的群与别人不受影响）。
+async fn handle_memory_forget(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    let keyword = msg
+        .text()
+        .unwrap_or("")
+        .split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        bot.send_message(
+            msg.chat.id,
+            "用法：/忘记 <关键词>\n例：/忘记 花生（会删除你自己的全局条目和本群条目）",
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(user_id) = msg.from.as_ref().map(|user| user.id.0 as i64) else {
+        bot.send_message(msg.chat.id, "⚠️ 无法识别你的身份，请稍后再试。")
+            .await?;
+        return Ok(());
+    };
+    match state
+        .personal_memories
+        .forget_matching(user_id, msg.chat.id.0, keyword)
+        .await
+    {
+        Ok(report) if report.total() == 0 => {
+            bot.send_message(
+                msg.chat.id,
+                format!("📭 没找到包含「{keyword}」的记忆，可以用 /记忆 看看记了什么。"),
+            )
+            .await?;
+        }
+        Ok(report) => {
+            bot.send_message(
+                msg.chat.id,
+                format!(
+                    "🧹 已忘记「{keyword}」相关 {} 条：全局 {} 条、本会话 {} 条。",
+                    report.total(),
+                    report.global_removed,
+                    report.session_removed
+                ),
+            )
+            .await?;
+        }
+        Err(error) => {
+            warn!(?error, user_id, chat_id = msg.chat.id.0, "删除记忆失败");
+            bot.send_message(msg.chat.id, "⚠️ 删除失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// 记忆类别 → 中文短标签。
+fn memory_kind_label(kind: &str) -> &str {
+    match kind {
+        "identity" => "身份",
+        "preference" => "偏好",
+        "interest" => "兴趣",
+        "communication" => "表达习惯",
+        "project" => "工作/项目",
+        "relationship" => "关系",
+        "location" => "地点",
+        "habit" => "习惯",
+        "goal" => "计划",
+        "skill" => "技能",
+        other => other,
+    }
+}
+
+/// `updated_at` 只留日期部分（YYYY-MM-DD），回执更干净。
+fn memory_date(updated_at: &str) -> &str {
+    updated_at.get(..10).unwrap_or(updated_at)
+}
+
+/// 渲染 `/记忆` 回执：范围、类别、内容、日期都必须写清楚。
+fn render_memory_listing(
+    listing: &rmiobot_storage::PersonalMemoryListing,
+    is_private: bool,
+) -> String {
+    if listing.global.is_empty() && listing.session.is_empty() {
+        return "📭 我还没有关于你的记忆。".to_string();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !listing.global.is_empty() {
+        lines.push(format!(
+            "🧠 关于你的全局记忆（跨群可见，共 {} 条）",
+            listing.global.len()
+        ));
+        lines.extend(
+            listing
+                .global
+                .iter()
+                .map(|item| format_memory_item(item)),
+        );
+    }
+    let scope_label = if is_private {
+        "本会话记忆"
+    } else {
+        "本群记忆"
+    };
+    if !listing.session.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(format!(
+            "🏠 {scope_label}（只在这里可见，共 {} 条）",
+            listing.session.len()
+        ));
+        lines.extend(
+            listing
+                .session
+                .iter()
+                .map(|item| format_memory_item(item)),
+        );
+    }
+    lines.push(String::new());
+    lines.push("用 /忘记 <关键词> 可以删掉相关条目。".to_string());
+    let text = lines.join("\n");
+    text.chars().take(MEMORY_REPLY_MAX_CHARS).collect()
+}
+
+fn format_memory_item(item: &rmiobot_storage::PersonalMemoryListItem) -> String {
+    format!(
+        "• [{}] {} · {}",
+        memory_kind_label(&item.kind),
+        item.content,
+        memory_date(&item.updated_at)
+    )
+}
+
 async fn require_group_command_admin(
     bot: &Bot,
     msg: &Message,
@@ -1464,5 +1642,71 @@ mod menu_tests {
             "text": "/menu"
         }))
         .expect("valid Telegram service message fixture")
+    }
+
+    fn memory_item(
+        scope: rmiobot_storage::MemoryScope,
+        kind: &str,
+        content: &str,
+        updated_at: &str,
+    ) -> rmiobot_storage::PersonalMemoryListItem {
+        rmiobot_storage::PersonalMemoryListItem {
+            scope,
+            memory_key: "k".into(),
+            kind: kind.into(),
+            content: content.into(),
+            confidence: 0.9,
+            updated_at: updated_at.into(),
+        }
+    }
+
+    /// `/记忆` 必须分别标出「跨群可见」与「只在本群可见」，并带日期。
+    #[test]
+    fn memory_listing_marks_scope_kind_and_date() {
+        let listing = rmiobot_storage::PersonalMemoryListing {
+            global: vec![memory_item(
+                rmiobot_storage::MemoryScope::Global,
+                "preference",
+                "对花生过敏",
+                "2026-11-07 10:00:00",
+            )],
+            session: vec![memory_item(
+                rmiobot_storage::MemoryScope::Session,
+                "relationship",
+                "本群把周一叫作副本重置日",
+                "2026-11-05 22:13:04",
+            )],
+        };
+        let text = render_memory_listing(&listing, false);
+        assert!(text.contains("关于你的全局记忆（跨群可见"), "{text}");
+        assert!(text.contains("本群记忆（只在这里可见"), "{text}");
+        assert!(text.contains("• [偏好] 对花生过敏 · 2026-11-07"), "{text}");
+        assert!(
+            text.contains("• [关系] 本群把周一叫作副本重置日 · 2026-11-05"),
+            "{text}"
+        );
+        assert!(text.contains("/忘记"), "{text}");
+    }
+
+    #[test]
+    fn memory_listing_in_private_chat_says_session() {
+        let listing = rmiobot_storage::PersonalMemoryListing {
+            global: Vec::new(),
+            session: vec![memory_item(
+                rmiobot_storage::MemoryScope::Session,
+                "habit",
+                "习惯深夜出没",
+                "2026-11-06 01:02:03",
+            )],
+        };
+        let text = render_memory_listing(&listing, true);
+        assert!(text.contains("本会话记忆"), "{text}");
+        assert!(!text.contains("本群记忆"), "{text}");
+    }
+
+    #[test]
+    fn empty_memory_listing_is_friendly() {
+        let text = render_memory_listing(&rmiobot_storage::PersonalMemoryListing::default(), false);
+        assert!(text.contains("还没有关于你的记忆"), "{text}");
     }
 }

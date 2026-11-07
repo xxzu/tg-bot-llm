@@ -771,7 +771,7 @@ fn memory_mutation(
     }
     let scope_chat_id = match extraction.scope {
         MemoryExtractionScope::Global => GLOBAL_MEMORY_SCOPE,
-        MemoryExtractionScope::Chat => chat_id,
+        MemoryExtractionScope::Session => chat_id,
     };
     match extraction.action {
         // 接梗由 cue store 处理，不落个性化记忆。
@@ -817,6 +817,8 @@ fn has_personal_memory_signal(text: &str) -> bool {
         "其实我",
         "不是，我",
         "记住",
+        // 过敏/忌口属于安全相关的个人事实，值得当轮就提炼（其余事实等周期提炼即可）。
+        "过敏",
         // 群友现场教接梗：「以后有人说 X 你就接 Y」——立刻触发一次整理，好让 cue 及时入库。
         "以后有人说",
         "以后有人",
@@ -1411,7 +1413,7 @@ mod trusted_chat_tests {
                 trigger: "下雨了".into(),
                 reply: "带伞了吗猪".into(),
             },
-            scope: MemoryExtractionScope::Chat,
+            scope: MemoryExtractionScope::Session,
             key: String::new(),
             kind: String::new(),
             content: String::new(),
