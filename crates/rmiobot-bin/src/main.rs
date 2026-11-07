@@ -6,7 +6,7 @@ use rmiobot_pipeline::ChatPipeline;
 use rmiobot_spam::BayesSpamConfig as SpamRuntimeConfig;
 use rmiobot_storage::{
     connect_all, BayesStore, BotGuardRepo, ConversationStore, CueStore, GroupSettingsRepo,
-    MessageCacheStore, ModerationRecordsRepo, PersonalMemoryStore, SelfMemoryStore,
+    MessageCacheStore, ModerationRecordsRepo, PersonalMemoryStore, ProactiveStore, SelfMemoryStore,
     SessionSettingsRepo, SpamWarningsRepo,
 };
 use std::sync::Arc;
@@ -21,6 +21,7 @@ mod history;
 mod media;
 mod menu_session;
 mod present;
+mod proactive;
 mod reaction;
 mod rag;
 mod runtime;
@@ -224,6 +225,19 @@ async fn main() -> Result<()> {
     };
 
     handlers::message::spawn_sticker_embedding_backfill(bot.clone(), state.clone());
+
+    // 主动搭话：群里安静太久时偶尔插一句。默认关闭；enabled=false 时后台只 sleep，
+    // 不做任何数据库查询（见 proactive::tick 的首个分支）。
+    {
+        let gateway = proactive::RuntimeGateway::new(
+            bot.clone(),
+            state.llm.clone(),
+            ProactiveStore::new(pools.main.clone()),
+            config.performance.clone(),
+            config.agent.streaming,
+        );
+        proactive::spawn_loop(gateway, config.proactive.clone());
+    }
 
     // 启动时清理过期接梗；失败只记日志，不影响启动。
     {

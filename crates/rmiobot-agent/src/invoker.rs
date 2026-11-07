@@ -1,4 +1,4 @@
-use crate::client::{LlmError, OpenAiClient, RoutedLlmError};
+use crate::client::{LlmChatRequest, LlmError, OpenAiClient, RoutedLlmError};
 use crate::cue::CueProvider;
 use crate::dispatcher::DefaultLlmInvoker;
 use crate::history::HistoryProvider;
@@ -163,6 +163,44 @@ impl LlmRuntime {
             .transcribe(audio, filename, timeout_sec)
             .await
             .map_err(Into::into)
+    }
+
+    /// 一次性轻量补全：不注入群历史、不写会话轮次、不注册 follow-up、不经过工具循环。
+    ///
+    /// 供「主动搭话」这类旁路场景使用：调用方自己拼 prompt，本方法只负责选模型、
+    /// 走 provider 路由（含失败转移与健康记录）并在超时后放弃。
+    pub async fn chat_once(
+        &self,
+        chat_id: i64,
+        system_prompt: &str,
+        user_message: &str,
+        timeout_sec: u64,
+    ) -> Result<String, String> {
+        let selected = self.selected_model(chat_id).await;
+        let targets = self
+            .client
+            .provider_router()
+            .candidates(&selected, &self.agent.fallback_models);
+        let request = LlmChatRequest {
+            system_prompt: system_prompt.to_string(),
+            history: Vec::new(),
+            user_message: user_message.to_string(),
+            timeout_sec: timeout_sec.max(1),
+        };
+        let mut last_error = None;
+        for target in targets {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_sec.max(1)),
+                self.client.chat_target(&target, request.clone()),
+            )
+            .await;
+            match result {
+                Ok(Ok(text)) => return Ok(text),
+                Ok(Err(error)) => last_error = Some(error.to_string()),
+                Err(_) => last_error = Some("一次性补全超时".to_string()),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "没有可用的对话模型".to_string()))
     }
 
     pub async fn provider_health_snapshots(&self) -> Vec<(String, u32, ProviderHealthSnapshot)> {

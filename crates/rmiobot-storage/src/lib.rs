@@ -11,6 +11,7 @@ mod message_cache;
 mod moderation_records;
 mod personal_memory;
 mod pool;
+mod proactive_store;
 mod rag_store;
 mod self_memory;
 mod session_settings;
@@ -37,6 +38,7 @@ pub use personal_memory::{
     PersonalMemoryMutation, PersonalMemorySnapshot, PersonalMemoryStore, GLOBAL_MEMORY_SCOPE,
 };
 pub use pool::{connect_all, connect_bayes, connect_main, StoragePools};
+pub use proactive_store::{ChatActivity, ProactiveState, ProactiveStore};
 pub use rag_store::{
     RagChunk, RagSearchFilter, RagSearchHit, RagStore, RAG_STATUS_FAILED, RAG_STATUS_PENDING,
     RAG_STATUS_READY,

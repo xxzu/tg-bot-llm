@@ -25,6 +25,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub reaction: ReactionConfig,
     #[serde(default)]
+    pub proactive: ProactiveConfig,
+    #[serde(default)]
     pub bayes_spam: BayesSpamConfig,
     #[serde(default)]
     pub bot_guard: BotGuardConfig,
@@ -593,6 +595,89 @@ pub struct ReactionConfig {
     /// 同一个群两次点表情的最小间隔（秒）。
     #[serde(default = "default_reaction_cooldown")]
     pub cooldown_sec: u64,
+}
+
+/// 主动搭话：群里安静太久时，机器人像群友一样偶尔插一句话。
+///
+/// 默认全部关闭（`enabled = false`），由使用者手动打开；打开后仍受夜间静默、
+/// 每群冷却与每日上限约束，避免刷屏或半夜扰民。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProactiveConfig {
+    /// 总开关，默认关闭。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 群里安静多少分钟后才考虑开口。
+    #[serde(default = "default_proactive_idle_minutes")]
+    pub idle_minutes: u32,
+    /// 满足全部条件时，本次检查真正开口的概率（0.0 - 1.0）。
+    #[serde(default = "default_proactive_probability")]
+    pub probability: f64,
+    /// 同一个群两次主动搭话的最小间隔（分钟）。
+    #[serde(default = "default_proactive_cooldown_minutes")]
+    pub cooldown_minutes: u32,
+    /// 静默时段（本地小时，0-23）；这些小时里一句话都不说。
+    #[serde(default = "default_proactive_quiet_hours")]
+    pub quiet_hours: Vec<u32>,
+    /// 每个群每天的主动搭话上限。
+    #[serde(default = "default_proactive_max_per_day")]
+    pub max_per_day: u32,
+    /// 后台检查周期（分钟）。
+    #[serde(default = "default_proactive_check_interval_minutes")]
+    pub check_interval_minutes: u32,
+    /// 只统计最近多少天内有消息的群。
+    #[serde(default = "default_proactive_active_days")]
+    pub active_days: i64,
+    /// 单条主动消息的最大字符数，超出则放弃发送。
+    #[serde(default = "default_proactive_max_chars")]
+    pub max_chars: usize,
+}
+
+fn default_proactive_idle_minutes() -> u32 {
+    180
+}
+
+fn default_proactive_probability() -> f64 {
+    0.15
+}
+
+fn default_proactive_cooldown_minutes() -> u32 {
+    240
+}
+
+fn default_proactive_quiet_hours() -> Vec<u32> {
+    (0..=7).collect()
+}
+
+fn default_proactive_max_per_day() -> u32 {
+    2
+}
+
+fn default_proactive_check_interval_minutes() -> u32 {
+    10
+}
+
+fn default_proactive_active_days() -> i64 {
+    7
+}
+
+fn default_proactive_max_chars() -> usize {
+    60
+}
+
+impl Default for ProactiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_minutes: default_proactive_idle_minutes(),
+            probability: default_proactive_probability(),
+            cooldown_minutes: default_proactive_cooldown_minutes(),
+            quiet_hours: default_proactive_quiet_hours(),
+            max_per_day: default_proactive_max_per_day(),
+            check_interval_minutes: default_proactive_check_interval_minutes(),
+            active_days: default_proactive_active_days(),
+            max_chars: default_proactive_max_chars(),
+        }
+    }
 }
 
 fn default_reaction_probability() -> f64 {

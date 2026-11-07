@@ -3,11 +3,11 @@
 mod model;
 
 pub use model::{
-    ReactionConfig,
     AgentConfig, AgentModelConfig, AgentProviderConfig, AgentToolsConfig, AppConfig,
     BayesSpamConfig, BotGuardConfig, HealthConfig, MlConfig, MlEmbeddingsConfig,
     MlFollowUpJudgeConfig, MlStickerEmbeddingsConfig, PerformanceConfig, PersonalMemoryConfig,
-    ProviderRoutingConfig, RagConfig, RuntimeConfig, TelegramConfig,
+    ProactiveConfig, ProviderRoutingConfig, RagConfig, ReactionConfig, RuntimeConfig,
+    TelegramConfig,
 };
 
 use figment::{
@@ -168,6 +168,30 @@ impl AppConfig {
                 || routing.half_open_after_sec > routing.max_cooldown_sec
             {
                 return Err("Provider 冷却配置无效".into());
+            }
+        }
+        if self.proactive.enabled {
+            let proactive = &self.proactive;
+            if !(0.0..=1.0).contains(&proactive.probability) {
+                return Err("proactive.probability 必须在 0.0 - 1.0 之间".into());
+            }
+            if proactive.idle_minutes == 0 {
+                return Err("proactive.idle_minutes 必须大于 0".into());
+            }
+            if proactive.cooldown_minutes == 0 {
+                return Err("proactive.cooldown_minutes 必须大于 0".into());
+            }
+            if proactive.max_per_day == 0 {
+                return Err("proactive.max_per_day 必须大于 0".into());
+            }
+            if proactive.check_interval_minutes == 0 {
+                return Err("proactive.check_interval_minutes 必须大于 0".into());
+            }
+            if proactive.max_chars == 0 {
+                return Err("proactive.max_chars 必须大于 0".into());
+            }
+            if proactive.quiet_hours.iter().any(|hour| *hour > 23) {
+                return Err("proactive.quiet_hours 只能是 0-23 的小时".into());
             }
         }
         if matches!(self.runtime.mode.as_str(), "gray" | "production") {
@@ -452,6 +476,44 @@ mod tests {
         assert!(!cfg.rag.enabled);
         assert!(cfg.personal_memory.enabled);
         assert_eq!(cfg.personal_memory.review_interval_turns, 5);
+    }
+
+    #[test]
+    fn proactive_defaults_are_disabled_and_guarded() {
+        let cfg = ProactiveConfig::default();
+        assert!(!cfg.enabled, "主动搭话必须默认关闭");
+        assert_eq!(cfg.idle_minutes, 180);
+        assert!((cfg.probability - 0.15).abs() < f64::EPSILON);
+        assert_eq!(cfg.cooldown_minutes, 240);
+        assert_eq!(cfg.quiet_hours, (0..=7).collect::<Vec<u32>>());
+        assert_eq!(cfg.max_per_day, 2);
+        assert_eq!(cfg.check_interval_minutes, 10);
+
+        let example = AppConfig::load_example().expect("example config");
+        assert!(!example.proactive.enabled);
+        assert_eq!(example.proactive.max_per_day, 2);
+    }
+
+    #[test]
+    fn proactive_rejects_impossible_windows() {
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.backend.api_key = "test-key".into();
+        cfg.proactive.enabled = true;
+        cfg.validate().expect("baseline proactive config");
+
+        cfg.proactive.probability = 1.5;
+        assert!(cfg
+            .validate()
+            .expect_err("probability > 1 must fail")
+            .contains("proactive.probability"));
+
+        cfg.proactive.probability = 0.2;
+        cfg.proactive.quiet_hours = vec![24];
+        assert!(cfg
+            .validate()
+            .expect_err("hour 24 must fail")
+            .contains("quiet_hours"));
     }
 
     #[test]

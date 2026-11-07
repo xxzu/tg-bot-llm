@@ -236,3 +236,14 @@ member_resolver_api_hash = ""     # 启用时建议 env:TELEGRAM_API_HASH
 enabled = true
 host = "127.0.0.1"
 port = 8080
+
+# 主动搭话：群里安静太久时像群友一样偶尔插一句。
+# 默认关闭；打开后仍受夜间静默、每群冷却、每日上限和概率约束。
+[proactive]
+enabled = false              # 总开关，默认关闭
+idle_minutes = 180           # 群里安静多久才考虑开口
+probability = 0.15           # 满足条件的检查周期里开口的概率
+cooldown_minutes = 240       # 同一个群两次主动搭话的最小间隔
+quiet_hours = [0, 1, 2, 3, 4, 5, 6, 7]   # 这些小时不说话（本地时间）
+max_per_day = 2              # 每个群每天最多几次
+check_interval_minutes = 10  # 后台检查周期
