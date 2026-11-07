@@ -350,6 +350,14 @@ flowchart LR
 - 仅为真正注入的条目累加 `hit_count`；未命中时零查询成本以外的开销；
 - 匹配失败视为无命中（fail-open），绝不阻断回复。
 
+**接梗（cue）自动收录**（Phase 2b，在后台个性化记忆整理时执行）：
+
+- 提炼 prompt 允许 `action=create_cue`（`trigger` + `reply`），只抽群友**明确教**的「听到 A 就接 B」，
+  模型不许自行推断；`trigger` 至少 2 字，超长/缺字段的条目单条丢弃，不影响同批记忆；
+- 命中该动作时调 `CueStore::add(chat_id, trigger, reply, 教的人 user_id)`，只写入教学发生的那个群；
+- 写入失败只记 `warn` 并跳过（fail-open），不阻断后台整理；
+- 因此不需要管理员，也不用 `/接梗` 命令；`/接梗列表`、`/删梗` 仍可人工管理自动收进来的条目。
+
 **输出**：`DispatchResult`
 
 #### Stage 4: `present`

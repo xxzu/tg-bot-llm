@@ -712,6 +712,18 @@ fn spawn_personal_memory_review(
 
         let mut applied = 0_u64;
         for extraction in extracted.memories {
+            // 群友随口教的「听到 A 就接 B」→ 自动入库为 cue，失败只 warn 不中断。
+            if let MemoryExtractionAction::CreateCue { trigger, reply } = &extraction.action {
+                match state.cues.add(chat_id, trigger, reply, user_id).await {
+                    Ok(cue_id) => {
+                        debug!(user_id, chat_id, cue_id, "记忆整理自动收录接梗");
+                    }
+                    Err(error) => {
+                        warn!(?error, user_id, chat_id, "自动收录接梗失败，静默跳过");
+                    }
+                }
+                continue;
+            }
             let Some(mutation) = memory_mutation(extraction, chat_id, config.min_confidence) else {
                 continue;
             };
@@ -762,6 +774,8 @@ fn memory_mutation(
         MemoryExtractionScope::Chat => chat_id,
     };
     match extraction.action {
+        // 接梗由 cue store 处理，不落个性化记忆。
+        MemoryExtractionAction::CreateCue { .. } => None,
         MemoryExtractionAction::Remove => Some(PersonalMemoryMutation::Remove {
             scope_chat_id,
             memory_key: extraction.key,
@@ -803,6 +817,10 @@ fn has_personal_memory_signal(text: &str) -> bool {
         "其实我",
         "不是，我",
         "记住",
+        // 群友现场教接梗：「以后有人说 X 你就接 Y」——立刻触发一次整理，好让 cue 及时入库。
+        "以后有人说",
+        "以后有人",
+        "你就接",
     ]
     .iter()
     .any(|signal| normalized.contains(signal))
@@ -1378,6 +1396,30 @@ mod trusted_chat_tests {
         assert!(has_personal_memory_signal("其实我更喜欢短一点的回答"));
         assert!(has_personal_memory_signal("以后叫我阿七"));
         assert!(!has_personal_memory_signal("Rust 的生命周期怎么理解"));
+    }
+
+    #[test]
+    fn cue_teaching_counts_as_memory_signal() {
+        assert!(has_personal_memory_signal("以后有人说「下雨了」你就接「带伞了吗猪」"));
+        assert!(has_personal_memory_signal("以后有人刷下雨了，你就接带伞了吗猪"));
+    }
+
+    #[test]
+    fn create_cue_extraction_skips_personal_memory() {
+        let extraction = MemoryExtraction {
+            action: MemoryExtractionAction::CreateCue {
+                trigger: "下雨了".into(),
+                reply: "带伞了吗猪".into(),
+            },
+            scope: MemoryExtractionScope::Chat,
+            key: String::new(),
+            kind: String::new(),
+            content: String::new(),
+            confidence: 0.95,
+            tags: Vec::new(),
+            valid_from: None,
+        };
+        assert!(memory_mutation(extraction, -100, 0.82).is_none());
     }
 
     #[test]

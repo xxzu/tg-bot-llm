@@ -3,11 +3,12 @@ use crate::{LlmRuntime, PersonalMemoryContext};
 use serde::Deserialize;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryExtractionAction {
     Upsert,
     Remove,
+    /// 群友明确教了「听到 A 就接 B」：抽成 cue 自动入库，无需管理员打命令。
+    CreateCue { trigger: String, reply: String },
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -17,23 +18,106 @@ pub enum MemoryExtractionScope {
     Chat,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryExtraction {
     pub action: MemoryExtractionAction,
     pub scope: MemoryExtractionScope,
     pub key: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub content: String,
-    #[serde(default)]
     pub confidence: f64,
     /// 自由标签（如 ["地点","饮食"]）；缺省为空。
-    #[serde(default)]
     pub tags: Vec<String>,
     /// 生效时间（YYYY-MM-DD）；缺省为 None。
-    #[serde(default)]
     pub valid_from: Option<String>,
+}
+
+/// cue 触发语最少字数：与 storage 侧 `MIN_TRIGGER_CHARS` 对齐，避免入库后才被拒。
+const MIN_CUE_TRIGGER_CHARS: usize = 2;
+/// cue 接法最长字数：与 storage 侧 `MAX_REPLY_CHARS` 对齐。
+const MAX_CUE_REPLY_CHARS: usize = 120;
+
+/// 模型原始条目：字段全部可缺省，逐条转换，坏条目丢弃而不是整批失败（fail-open）。
+#[derive(Debug, Deserialize)]
+struct RawExtraction {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    scope: Option<MemoryExtractionScope>,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    confidence: f64,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    valid_from: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    reply: Option<String>,
+}
+
+impl TryFrom<RawExtraction> for MemoryExtraction {
+    type Error = String;
+
+    fn try_from(raw: RawExtraction) -> Result<Self, Self::Error> {
+        let tag = raw.action.trim().to_ascii_lowercase();
+        let action = match tag.as_str() {
+            "upsert" => MemoryExtractionAction::Upsert,
+            "remove" => MemoryExtractionAction::Remove,
+            "create_cue" | "cue" => {
+                let trigger = raw.trigger.unwrap_or_default().trim().to_string();
+                let reply = raw.reply.unwrap_or_default().trim().to_string();
+                if trigger.chars().count() < MIN_CUE_TRIGGER_CHARS {
+                    return Err("接梗触发语至少 2 个字".into());
+                }
+                if reply.is_empty() {
+                    return Err("接梗缺少接法".into());
+                }
+                if reply.chars().count() > MAX_CUE_REPLY_CHARS {
+                    return Err("接梗接法过长".into());
+                }
+                MemoryExtractionAction::CreateCue { trigger, reply }
+            }
+            other => return Err(format!("未知的记忆动作: {other}")),
+        };
+        let scope = match raw.scope {
+            Some(scope) => scope,
+            None if matches!(action, MemoryExtractionAction::CreateCue { .. }) => {
+                MemoryExtractionScope::Chat
+            }
+            None => return Err("缺少 scope".into()),
+        };
+        let key = raw.key.trim().to_string();
+        if key.is_empty() && !matches!(action, MemoryExtractionAction::CreateCue { .. }) {
+            return Err("缺少 key".into());
+        }
+        Ok(Self {
+            action,
+            scope,
+            key,
+            kind: raw.kind,
+            content: raw.content,
+            confidence: raw.confidence,
+            tags: raw.tags,
+            valid_from: raw.valid_from,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryExtraction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Self::try_from(RawExtraction::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// 一次提炼的完整结果：细粒度事实 + 聚合画像。
@@ -47,7 +131,7 @@ pub struct MemoryExtractionOutcome {
 #[derive(Debug, Deserialize)]
 struct ExtractionEnvelope {
     #[serde(default)]
-    memories: Vec<MemoryExtraction>,
+    memories: Vec<RawExtraction>,
     /// 可选：本次提炼出的结构化用户画像（任意 JSON 对象）。
     #[serde(default)]
     profile: Option<serde_json::Value>,
@@ -127,8 +211,10 @@ const EXTRACTION_SYSTEM_PROMPT: &str = r#"你是聊天机器人的后台长期�
 7. 每条附 tags（1-3 个中文短标签，如 ["地点"]、["饮食","偏好"]）；能确定时间就附 valid_from（YYYY-MM-DD）。
 8. 最多 8 项。
 9. profile 是聚合后的结构化用户画像（JSON 对象），只写有依据的字段，没有的省略。建议字段：nickname、location{city,district}、occupation、language、communication[]、interests[]、relationship_tone、notes[]。每次输出完整的最新画像（合并旧值）；确实无变化时省略 profile。
+10. 如果这段对话里有人明确教了「听到 A 就接 B」这种无害的梗（例：以后有人说「下雨了」你就说「带伞了吗猪」），抽成 action=create_cue 的条目：trigger 填 A、reply 填 B。只抽明确教的，不要自己推断或编造。trigger 至少 2 个字，reply 用原话、不要扩写。这类条目不需要 scope/key/kind/content。
 
 严格输出：{"memories":[{"action":"upsert|remove","scope":"global|chat","key":"...","kind":"...","content":"...","confidence":0.0,"tags":["..."],"valid_from":"YYYY-MM-DD"}],"profile":{"nickname":"...","location":{"city":"...","district":"..."}}}
+教梗条目单独长这样：{"action":"create_cue","trigger":"下雨了","reply":"带伞了吗猪"}
 remove 可省略 kind/content，confidence 仍表示识别纠正意图的把握。无内容输出 {"memories":[]}。"#;
 
 fn render_existing(existing: &PersonalMemoryContext) -> String {
@@ -167,8 +253,14 @@ fn parse_extractions(text: &str) -> Result<MemoryExtractionOutcome, String> {
         .profile
         .filter(|value| value.is_object())
         .and_then(|value| serde_json::to_string(&value).ok());
+    // 单条不合格（字段缺失/动作未知）只丢弃这一条，不影响同批其他记忆。
     Ok(MemoryExtractionOutcome {
-        memories: envelope.memories.into_iter().take(8).collect(),
+        memories: envelope
+            .memories
+            .into_iter()
+            .filter_map(|raw| MemoryExtraction::try_from(raw).ok())
+            .take(8)
+            .collect(),
         profile,
     })
 }
@@ -204,5 +296,72 @@ mod tests {
             .expect("empty")
             .memories
             .is_empty());
+    }
+
+    #[test]
+    fn taught_joke_becomes_create_cue() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"create_cue","trigger":"下雨了","reply":"带伞了吗猪"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(parsed.memories.len(), 1);
+        match &parsed.memories[0].action {
+            MemoryExtractionAction::CreateCue { trigger, reply } => {
+                assert_eq!(trigger, "下雨了");
+                assert_eq!(reply, "带伞了吗猪");
+            }
+            other => panic!("应解析成 CreateCue，实际是 {other:?}"),
+        }
+        // 教梗条目没有 scope/key，缺省按本群处理。
+        assert_eq!(parsed.memories[0].scope, MemoryExtractionScope::Chat);
+    }
+
+    #[test]
+    fn ordinary_chat_yields_no_cue() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"upsert","scope":"global","key":"interest.rust","kind":"interest","content":"长期关注 Rust","confidence":0.9}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(parsed.memories.len(), 1);
+        assert!(
+            !parsed
+                .memories
+                .iter()
+                .any(|m| matches!(m.action, MemoryExtractionAction::CreateCue { .. })),
+            "普通对话不应产生接梗"
+        );
+        // 完全没有记忆条目时同样不产生接梗。
+        assert!(parse_extractions("{\"memories\":[]}")
+            .expect("empty")
+            .memories
+            .is_empty());
+    }
+
+    #[test]
+    fn existing_upsert_action_is_unchanged() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"upsert","scope":"global","key":"communication.style","kind":"communication","content":"偏好直接回答","confidence":0.93,"tags":["沟通"],"valid_from":"2026-01-02"}],"profile":{"nickname":"阿七"}}"#,
+        )
+        .expect("parse");
+        let memory = &parsed.memories[0];
+        assert_eq!(memory.action, MemoryExtractionAction::Upsert);
+        assert_eq!(memory.scope, MemoryExtractionScope::Global);
+        assert_eq!(memory.key, "communication.style");
+        assert_eq!(memory.kind, "communication");
+        assert_eq!(memory.content, "偏好直接回答");
+        assert_eq!(memory.tags, vec!["沟通".to_string()]);
+        assert_eq!(memory.valid_from.as_deref(), Some("2026-01-02"));
+        assert!(parsed.profile.expect("profile").contains("阿七"));
+    }
+
+    #[test]
+    fn malformed_cue_is_dropped_without_losing_other_memories() {
+        let parsed = parse_extractions(
+            r#"{"memories":[{"action":"create_cue","trigger":"雨","reply":"带伞"},{"action":"create_cue","trigger":"加班"},{"action":"upsert","scope":"chat","key":"habit.night","kind":"habit","content":"常深夜出没","confidence":0.8}]}"#,
+        )
+        .expect("parse");
+        // 单字触发语和缺 reply 的条目被丢弃，正常记忆保留。
+        assert_eq!(parsed.memories.len(), 1);
+        assert_eq!(parsed.memories[0].action, MemoryExtractionAction::Upsert);
     }
 }
