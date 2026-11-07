@@ -187,6 +187,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     &reply,
                     chat_type,
                     rmiobot_core::ReplyDeliveryMode::MultiSegment,
+                    state.config.agent.reply_max_chars,
                     &state.config.performance,
                 )
                 .await?;
@@ -503,12 +504,14 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
         let stream_bot = bot.clone();
         let stream_message = msg.clone();
         let stream_perf = state.config.performance.clone();
+        let stream_max_chars = state.config.agent.reply_max_chars;
         let task = tokio::spawn(async move {
             send_live_stream(
                 &stream_bot,
                 stream_message.chat.id,
                 Some(stream_message),
                 rx,
+                stream_max_chars,
                 &stream_perf,
             )
             .await
@@ -550,6 +553,7 @@ pub async fn handle_chat_message(bot: Bot, msg: Message, state: AppState) -> Res
                     &reply,
                     chat_type,
                     outcome.delivery_mode,
+                    state.config.agent.reply_max_chars,
                     &state.config.performance,
                 )
                 .await?

@@ -150,6 +150,10 @@ pub struct AgentConfig {
     /// 接受并保存的单条模型回复最大字符数。
     #[serde(default = "default_max_output_chars")]
     pub max_output_chars: usize,
+    /// 发送前把回复截断到的字符上限（照抄大肥鱼 `limited()`）。
+    /// 只影响「发出去的长度」：不参与模型请求参数，也不改变 `max_output_chars` 的输出守卫语义。
+    #[serde(default = "default_reply_max_chars")]
+    pub reply_max_chars: usize,
     /// 注入模型的历史消息总字符预算，从最新消息向前保留。
     #[serde(default = "default_history_max_chars")]
     pub history_max_chars: usize,
@@ -202,6 +206,7 @@ impl Default for AgentConfig {
             max_output_tokens: default_max_output_tokens(),
             temperature: None,
             max_output_chars: default_max_output_chars(),
+            reply_max_chars: default_reply_max_chars(),
             history_max_chars: default_history_max_chars(),
             system_prompt_max_chars: default_system_prompt_max_chars(),
             session_prompt_max_chars: default_session_prompt_max_chars(),
@@ -914,6 +919,10 @@ fn default_max_output_tokens() -> u32 {
 
 fn default_max_output_chars() -> usize {
     12_000
+}
+
+fn default_reply_max_chars() -> usize {
+    120
 }
 
 fn default_history_max_chars() -> usize {

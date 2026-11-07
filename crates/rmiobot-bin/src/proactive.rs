@@ -307,6 +307,7 @@ pub struct RuntimeGateway {
     llm: LlmRuntime,
     store: ProactiveStore,
     perf: PerformanceConfig,
+    max_reply_chars: usize,
     nickname: String,
     streaming: bool,
 }
@@ -317,6 +318,7 @@ impl RuntimeGateway {
         llm: LlmRuntime,
         store: ProactiveStore,
         perf: PerformanceConfig,
+        max_reply_chars: usize,
         streaming: bool,
     ) -> Self {
         let nickname = perf.bot_nickname.clone();
@@ -325,6 +327,7 @@ impl RuntimeGateway {
             llm,
             store,
             perf,
+            max_reply_chars,
             nickname,
             streaming,
         }
@@ -372,6 +375,7 @@ impl ProactiveGateway for RuntimeGateway {
             text,
             ChatType::Supergroup,
             mode,
+            self.max_reply_chars,
             &self.perf,
         )
         .await

@@ -13,6 +13,7 @@ pub mod simple_reply;
 pub mod spam_enforcement;
 pub mod stream;
 pub mod trigger;
+pub mod truncate;
 
 pub use bot_conversation::{BotConversationStore, BotConversationTurn, BOT_CONVERSATION_MAX_TURNS};
 pub use context::build_incoming_context;
@@ -28,3 +29,4 @@ pub use stream::{
     stream_preview,
 };
 pub use trigger::{classify_trigger, is_explicit_wake};
+pub use truncate::limit_reply;

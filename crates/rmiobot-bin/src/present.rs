@@ -3,8 +3,8 @@ use rand::SeedableRng;
 use rmiobot_config::PerformanceConfig;
 use rmiobot_core::{ChatType, ReplyDeliveryMode};
 use rmiobot_pipeline::{
-    ensure_telegram_text, needs_finalize_split, present_plan, should_edit_stream, split_for_stream,
-    stream_preview,
+    ensure_telegram_text, limit_reply, needs_finalize_split, present_plan, should_edit_stream,
+    split_for_stream, stream_preview,
 };
 use std::time::Instant;
 use teloxide::prelude::*;
@@ -285,6 +285,9 @@ pub async fn start_typing_keepalive(
     })
 }
 
+/// 发送前的唯一出口。`max_reply_chars` 来自 `agent.reply_max_chars`：
+/// 照抄大肥鱼 `QQPersona.limited()`，先压空白、回退句末标点、再硬切补省略号。
+#[allow(clippy::too_many_arguments)]
 pub async fn send_pipeline_reply(
     bot: &Bot,
     chat_id: ChatId,
@@ -292,8 +295,11 @@ pub async fn send_pipeline_reply(
     reply: &str,
     chat_type: ChatType,
     delivery_mode: ReplyDeliveryMode,
+    max_reply_chars: usize,
     perf: &PerformanceConfig,
 ) -> ResponseResult<DeliveryReceipt> {
+    let limited = limit_reply(reply, max_reply_chars);
+    let reply = limited.as_str();
     if reply.trim().is_empty() {
         return Ok(DeliveryReceipt::default());
     }
@@ -356,6 +362,14 @@ pub async fn send_pipeline_reply(
     Ok(receipt)
 }
 
+/// 流式预览同样受发送前长度上限约束：先 `limit_reply`，再按单条上限裁。
+fn limited_preview(content: &str, max_reply_chars: usize, perf: &PerformanceConfig) -> String {
+    stream_preview(
+        &limit_reply(content, max_reply_chars),
+        perf.stream_split_threshold,
+    )
+}
+
 /// 消费 Provider 的真实增量 token，并按 Telegram 限频要求节流编辑。
 /// 返回是否已经发送过消息；失败时调用方仍可用完整回答走普通发送回退。
 pub async fn send_live_stream(
@@ -363,6 +377,7 @@ pub async fn send_live_stream(
     chat_id: ChatId,
     reply_to: Option<Message>,
     mut rx: mpsc::Receiver<String>,
+    max_reply_chars: usize,
     perf: &PerformanceConfig,
 ) -> DeliveryReceipt {
     let started = Instant::now();
@@ -388,9 +403,10 @@ pub async fn send_live_stream(
             let request = bot
                 .send_message(
                     chat_id,
-                    markdown_to_telegram_html(&stream_preview(
+                    markdown_to_telegram_html(&limited_preview(
                         &content,
-                        perf.stream_split_threshold,
+                        max_reply_chars,
+                        perf,
                     )),
                 )
                 .parse_mode(ParseMode::Html);
@@ -401,9 +417,10 @@ pub async fn send_live_stream(
             };
             match sent {
                 Ok(message) => {
-                    last_rendered = markdown_to_telegram_html(&stream_preview(
+                    last_rendered = markdown_to_telegram_html(&limited_preview(
                         &content,
-                        perf.stream_split_threshold,
+                        max_reply_chars,
+                        perf,
                     ));
                     placeholder = Some(message);
                     last_edit = Instant::now();
@@ -424,7 +441,7 @@ pub async fn send_live_stream(
             false,
         ) {
             let rendered =
-                markdown_to_telegram_html(&stream_preview(&content, perf.stream_split_threshold));
+                markdown_to_telegram_html(&limited_preview(&content, max_reply_chars, perf));
             if let Some(message) = placeholder.as_ref() {
                 if rendered != last_rendered {
                     match bot
@@ -450,7 +467,10 @@ pub async fn send_live_stream(
         return DeliveryReceipt::default();
     };
     let mut receipt = DeliveryReceipt::from_message(&message);
-    let final_content = ensure_telegram_text(&content);
+    // 流式期间每个预览都过 limit_reply，收尾也必须再过一遍，
+    // 否则最后几个 token 会把超长尾巴重新写回去。
+    let limited_final = limit_reply(&content, max_reply_chars);
+    let final_content = ensure_telegram_text(&limited_final);
     if final_content.is_empty() {
         return receipt;
     }

@@ -244,6 +244,7 @@ async fn main() -> Result<()> {
             state.llm.clone(),
             ProactiveStore::new(pools.main.clone()),
             config.performance.clone(),
+            config.agent.reply_max_chars,
             config.agent.streaming,
         );
         proactive::spawn_loop(gateway, config.proactive.clone());

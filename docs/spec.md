@@ -704,7 +704,8 @@ pub struct PromptSectionMeta {
 | `messages_threshold` | 20 | 历史压缩阈值 |
 | `max_output_tokens` | 2048 | 发送给上游的单次生成 token 硬上限（工具循环与普通对话共用） |
 | `temperature` | 不发送 | 采样温度；省略时不下发该字段，沿用上游默认值 |
-| `max_output_chars` | 12000 | 单条回复验收与持久化字符上限；超限时安全回退 |
+| `max_output_chars` | 12000 | 输出守卫：模型输出超过此长度即判异常并中断流（**不是截断**） |
+| `reply_max_chars` | 120 | 发送前截断上限（照抄大肥鱼 `limited()`：压空白 → 回退句末标点 → 硬切补 `…`）；只影响发出去的长度，不参与模型请求参数 |
 | `history_max_chars` | 24000 | 注入模型的最近历史总字符预算 |
 | `system_prompt_max_chars` | 8000 | 渲染后的全局基础人格字符预算 |
 | `session_prompt_max_chars` | 2000 | 群 `/prompt` 附加人设字符预算，同时用于命令入口校验 |

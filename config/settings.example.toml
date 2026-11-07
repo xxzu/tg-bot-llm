@@ -50,7 +50,8 @@ messages_threshold = 20
 max_output_tokens = 2048
 # temperature: 采样温度；省略或注释掉则不发送该字段，沿用上游默认值。
 temperature = 0.7
-max_output_chars = 12000
+max_output_chars = 12000             # 输出守卫：超过即判为异常输出并中止（不是截断）
+reply_max_chars = 120               # 发送前截断上限（照抄大肥鱼 limited()，默认 120）
 history_max_chars = 24000
 system_prompt_max_chars = 8000      # 渲染后的全局基础人格上限
 session_prompt_max_chars = 2000     # 群 /prompt 附加人设上限

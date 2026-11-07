@@ -51,6 +51,9 @@ impl AppConfig {
             if self.agent.max_output_chars == 0 {
                 return Err("agent.max_output_chars 必须大于 0".into());
             }
+            if self.agent.reply_max_chars == 0 {
+                return Err("agent.reply_max_chars 必须大于 0".into());
+            }
             if self.agent.history_max_chars == 0 {
                 return Err("agent.history_max_chars 必须大于 0".into());
             }

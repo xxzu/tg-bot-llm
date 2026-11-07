@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use rmiobot_agent::{LlmRuntime, ModelSelector};
 use rmiobot_config::AppConfig;
+use rmiobot_pipeline::limit_reply;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -56,6 +57,8 @@ struct Args {
     dry_run: bool,
     with_context: bool,
     timeout_sec: u64,
+    /// 可选：对每条新回复套一层发送前的 `limit_reply`，看截断后的实际发送效果。
+    apply_limit: Option<usize>,
 }
 
 impl Args {
@@ -69,6 +72,7 @@ impl Args {
             dry_run: false,
             with_context: false,
             timeout_sec: 90,
+            apply_limit: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -91,6 +95,13 @@ impl Args {
                     args.timeout_sec = value
                         .parse()
                         .with_context(|| format!("--timeout 需要秒数，收到 {value}"))?;
+                }
+                "--apply-limit" => {
+                    let value = next(&mut it, "--apply-limit")?;
+                    let parsed: usize = value
+                        .parse()
+                        .with_context(|| format!("--apply-limit 需要正整数，收到 {value}"))?;
+                    args.apply_limit = Some(parsed.clamp(1, 2000));
                 }
                 "--with-context" => args.with_context = true,
                 "--dry-run" => args.dry_run = true,
@@ -122,6 +133,7 @@ fn print_help() {
   --db <path>         只读打开的主库，默认 data/rmiobot.db
   --env-file <path>   密钥环境文件，默认 config/secrets.env（取值永不打印）
   --with-context      额外带上该群最近 {CONTEXT_TURNS} 条消息做上下文
+  --apply-limit N     对生成结果套用发送前截断 limit_reply(N)，看实际发出的效果
   --dry-run           不调模型，只打印会测哪些对话
   --timeout N         单次生成超时秒数，默认 90
 
@@ -491,7 +503,10 @@ async fn main() -> Result<()> {
                 .await;
             match result {
                 Ok(reply) => {
-                    let reply = reply.trim().to_string();
+                    let reply = match args.apply_limit {
+                        Some(limit) => limit_reply(&reply, limit),
+                        None => reply.trim().to_string(),
+                    };
                     let metrics = Metrics::of(&reply);
                     let repeated = same_head(&reply, &original);
                     bucket.push(&metrics, Some(repeated));
