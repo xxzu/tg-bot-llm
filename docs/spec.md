@@ -342,6 +342,14 @@ flowchart LR
 4. 调用 `AgentRunner` 或简单 `LlmInvoker`
 5. 处理 tool loop 超时（`chat_tools_timeout_sec`）
 
+**接梗（cue）注入**（在 `DefaultLlmInvoker` 构建 prompt 时执行）：
+
+- 对本轮文本（当前消息 + 被引用消息）做 `CueStore::match_cues`，只查本群、未过期、
+  `trigger_text` 至少 2 字的约定，按触发语长度降序取前 3 条；
+- 命中才追加「【群友教过你的接梗】」段落，并注明「不强制使用、别解释这是梗、别说是谁教的」；
+- 仅为真正注入的条目累加 `hit_count`；未命中时零查询成本以外的开销；
+- 匹配失败视为无命中（fail-open），绝不阻断回复。
+
 **输出**：`DispatchResult`
 
 #### Stage 4: `present`
@@ -1047,6 +1055,20 @@ CREATE TABLE chat_stickers (
     embedding_attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, file_unique_id)
 );
+
+-- 接梗（cue）：群友教「听到 A 就接 B」，只在本群生效，默认一年后过期
+CREATE TABLE cues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id BIGINT NOT NULL,
+    trigger_text TEXT NOT NULL,          -- 触发语，匹配时要求至少 2 字且为消息子串
+    reply_text TEXT NOT NULL,            -- 约定的接法
+    created_by BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT (datetime('now')),
+    expires_at TIMESTAMPTZ NOT NULL,     -- 默认 now + 1 年，启动时清理过期行
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    last_hit_at TIMESTAMPTZ
+);
+CREATE INDEX idx_cues_chat ON cues(chat_id, id);
 ```
 
 ### 8.2 迁移策略

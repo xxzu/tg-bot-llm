@@ -2,6 +2,8 @@
 //! 不依赖 Telegram API，便于单测。
 
 const TELEGRAM_MAX_LEN: usize = 4096;
+/// 一条回复最多拆成几条消息（对标大肥鱼 QQ 机器人：10 条）。
+const MAX_CHUNKS: usize = 10;
 
 pub fn ensure_telegram_text(text: &str) -> String {
     text.trim().to_string()
@@ -18,12 +20,23 @@ pub fn split_for_stream(text: &str, threshold: usize) -> Vec<String> {
         return vec![content];
     }
 
+    // 对标大肥鱼：一条回复最多拆 10 条消息。
+    // 内容超长时按条数放大每块大小，避免刷屏。
+    let threshold = threshold.clamp(1, TELEGRAM_MAX_LEN);
+    let chunks_needed = total_chars.div_ceil(threshold);
+    let effective = if chunks_needed > MAX_CHUNKS {
+        (total_chars / MAX_CHUNKS) + 1
+    } else {
+        threshold
+    }
+    .clamp(1, TELEGRAM_MAX_LEN);
+
     let chars: Vec<char> = content.chars().collect();
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < chars.len() {
         let limit = if chunks.is_empty() {
-            threshold.clamp(1, TELEGRAM_MAX_LEN)
+            effective
         } else {
             TELEGRAM_MAX_LEN
         };
@@ -58,6 +71,12 @@ pub fn split_for_stream(text: &str, threshold: usize) -> Vec<String> {
             start += 1;
         }
     }
+    // 兜底：硬切场景下仍可能超过 MAX_CHUNKS，把多余的并进最后一条。
+    if chunks.len() > MAX_CHUNKS {
+        let tail: Vec<String> = chunks.split_off(MAX_CHUNKS - 1);
+        chunks.push(tail.join(""));
+    }
+
     chunks
 }
 
@@ -140,5 +159,44 @@ mod tests {
         assert!(chunks
             .iter()
             .all(|chunk| chunk.chars().count() <= TELEGRAM_MAX_LEN));
+    }
+}
+
+
+#[cfg(test)]
+mod max_chunks_tests {
+    use super::*;
+
+    fn make_text(chars: usize) -> String {
+        // 每 20 字一个句号，方便按句切
+        let mut s = String::new();
+        let mut n = 0;
+        while s.chars().count() < chars {
+            s.push_str("这是一句测试用的话。");
+            n += 1;
+            if n > 2000 { break; }
+        }
+        s
+    }
+
+    #[test]
+    fn short_text_single_chunk() {
+        let chunks = split_for_stream("一句话回复", 200);
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn medium_splits_into_few() {
+        let chunks = split_for_stream(&make_text(600), 200);
+        assert!(chunks.len() >= 2 && chunks.len() <= 4, "实际 {}", chunks.len());
+    }
+
+    #[test]
+    fn huge_capped_at_ten() {
+        let chunks = split_for_stream(&make_text(3000), 200);
+        assert!(chunks.len() <= MAX_CHUNKS, "超过 10 条: {}", chunks.len());
+        // 内容不丢
+        let joined: usize = chunks.iter().map(|c| c.chars().count()).sum();
+        assert!(joined >= 2900, "内容丢失: {}", joined);
     }
 }

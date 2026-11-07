@@ -3,6 +3,7 @@
 mod bayes_store;
 mod bot_guard;
 mod conversation;
+mod cue_store;
 mod group_config;
 mod legacy_migration;
 mod media_learning;
@@ -21,6 +22,9 @@ pub use bot_guard::{
     STATUS_PENDING, STATUS_PROMOTED,
 };
 pub use conversation::{ConversationMessage, ConversationStore, ROLE_ASSISTANT, ROLE_USER};
+pub use cue_store::{
+    Cue, CueStore, DEFAULT_TTL_DAYS, MAX_REPLY_CHARS, MAX_TRIGGER_CHARS, MIN_TRIGGER_CHARS,
+};
 pub use group_config::{GroupSettings, GroupSettingsRepo};
 pub use legacy_migration::{
     backup_sqlite, migrate_bayes, migrate_group_admin, LegacyMigrationReport,

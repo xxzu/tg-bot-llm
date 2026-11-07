@@ -3,7 +3,7 @@ use rmiobot_config::AppConfig;
 use rmiobot_ml::StickerEmbeddingModel;
 use rmiobot_pipeline::{BotConversationStore, ChatPipeline};
 use rmiobot_storage::{
-    BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MediaLearningStore,
+    BayesStore, BotGuardRepo, ConversationStore, CueStore, GroupSettingsRepo, MediaLearningStore,
     MessageCacheStore, ModerationRecordsRepo, PersonalMemoryStore, SessionSettingsRepo,
     SpamWarningsRepo,
 };
@@ -27,6 +27,7 @@ pub struct AppState {
     pub sticker_embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
     pub rag: Option<Arc<crate::rag::RagRuntime>>,
     pub sessions: SessionSettingsRepo,
+    pub cues: CueStore,
     pub throttle: Arc<crate::throttle::ChatThrottle>,
     pub menu_sessions: Arc<crate::menu_session::MenuSessionManager>,
 }

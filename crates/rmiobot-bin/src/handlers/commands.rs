@@ -184,6 +184,27 @@ pub async fn handle_command(bot: Bot, msg: Message, state: AppState) -> Response
         return Ok(());
     }
 
+    // 接梗（cue）：群友教「听到 A 就接 B」，只在本群生效。
+    if command == "/接梗列表" {
+        handle_cue_list(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if command == "/接梗" {
+        handle_cue_add(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if command == "/删梗" {
+        handle_cue_remove(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if command == "/清梗" {
+        handle_cue_clear(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
     if text.starts_with("/config") {
         if msg.chat.is_private() {
             bot.send_message(msg.chat.id, "⚠️ /config 仅在群组中可用。")
@@ -317,7 +338,9 @@ fn group_help_text() -> &'static str {
      • /listspam /listbanuser — 广告与封禁记录\n\
      • /stats [天数] — 违规统计（1–30 天）\n\
      • /ignore /unignore /ignorelist — 忽略用户管理\n\
-     • /allowbot /unallowbot /listbots — 机器人白名单\n\n\
+     • /allowbot /unallowbot /listbots — 机器人白名单\n\
+     • /接梗 触发语 → 接法 — 教我一个梗（本群生效一年）\n\
+     • /接梗列表 /删梗 <id> /清梗 — 管理本群接梗\n\n\
      时长支持 30s、10m、2h、1d；群管命令也可附带数字 user_id。\
      机器人需要群管理员以及删除消息、封禁用户权限。"
 }
@@ -964,6 +987,124 @@ async fn handle_feedspam(bot: &Bot, msg: &Message, state: &AppState) -> Response
         Err(error) => {
             warn!(?error, "投喂广告样本失败");
             bot.send_message(msg.chat.id, "⚠️ 广告样本训练失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/接梗 触发语 → 接法`：教一条群内约定。
+async fn handle_cue_add(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/接梗").await? {
+        return Ok(());
+    }
+    let text = msg.text().unwrap_or("");
+    let rest = text
+        .split_once(char::is_whitespace)
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or("");
+    let (trigger, reply) = match crate::cue::parse_cue_body(rest) {
+        Ok(parsed) => parsed,
+        Err(hint) => {
+            bot.send_message(
+                msg.chat.id,
+                format!("⚠️ {hint}\n例：/接梗 下雨了 → 带伞了吗猪"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let by = msg.from.as_ref().map(|user| user.id.0 as i64).unwrap_or(0);
+    match state.cues.add(msg.chat.id.0, &trigger, &reply, by).await {
+        Ok(id) => {
+            bot.send_message(
+                msg.chat.id,
+                format!("✅ 记住了 #{id}：听到「{trigger}」就接「{reply}」。"),
+            )
+            .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, "新增接梗失败");
+            bot.send_message(msg.chat.id, format!("⚠️ 没记住：{error}"))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/接梗列表`：列出本群约定与命中次数。
+async fn handle_cue_list(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/接梗列表").await? {
+        return Ok(());
+    }
+    match state.cues.list(msg.chat.id.0).await {
+        Ok(cues) => {
+            bot.send_message(msg.chat.id, crate::cue::render_cue_list(&cues))
+                .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, "查询接梗列表失败");
+            bot.send_message(msg.chat.id, "⚠️ 接梗列表查询失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/删梗 <id>`：删除本群一条约定。
+async fn handle_cue_remove(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/删梗").await? {
+        return Ok(());
+    }
+    let id = msg
+        .text()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|raw| raw.trim_start_matches('#').parse::<i64>().ok());
+    let Some(id) = id else {
+        bot.send_message(msg.chat.id, "用法：/删梗 <id>（id 见 /接梗列表）")
+            .await?;
+        return Ok(());
+    };
+    match state.cues.remove(msg.chat.id.0, id).await {
+        Ok(true) => {
+            bot.send_message(msg.chat.id, format!("✅ 已删除接梗 #{id}。"))
+                .await?;
+        }
+        Ok(false) => {
+            bot.send_message(
+                msg.chat.id,
+                format!("⚠️ 本群没有接梗 #{id}（可能已过期，用 /接梗列表 查看）。"),
+            )
+            .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, cue_id = id, "删除接梗失败");
+            bot.send_message(msg.chat.id, "⚠️ 删除失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/清梗`：清空本群约定。
+async fn handle_cue_clear(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/清梗").await? {
+        return Ok(());
+    }
+    match state.cues.clear(msg.chat.id.0).await {
+        Ok(0) => {
+            bot.send_message(msg.chat.id, "📭 本群没有接梗可清。")
+                .await?;
+        }
+        Ok(removed) => {
+            bot.send_message(msg.chat.id, format!("🧹 已清空本群 {removed} 条接梗。"))
+                .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, "清空接梗失败");
+            bot.send_message(msg.chat.id, "⚠️ 清空失败，请稍后再试。")
                 .await?;
         }
     }

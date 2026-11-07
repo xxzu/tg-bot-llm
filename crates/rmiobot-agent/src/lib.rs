@@ -1,6 +1,7 @@
 #![deny(unused_must_use)]
 
 mod client;
+mod cue;
 mod dispatcher;
 mod history;
 mod invoker;
@@ -16,6 +17,7 @@ mod tool_loop;
 mod tools;
 
 pub use history::{compress_history, HistoryProvider, HistorySearchQuery, HistorySearchResult};
+pub use cue::{render_cue_section, CueHint, CueProvider, MAX_INJECTED_CUES};
 pub use invoker::{InvocationError, LlmRuntime};
 pub use memory::{
     PersonalMemoryContext, PersonalMemoryFact, PersonalMemoryProvider, SelfMemoryFact,

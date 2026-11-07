@@ -5,15 +5,16 @@ use rmiobot_ml::{build_follow_up_judge, ChineseClipOnnx, StickerEmbeddingModel};
 use rmiobot_pipeline::ChatPipeline;
 use rmiobot_spam::BayesSpamConfig as SpamRuntimeConfig;
 use rmiobot_storage::{
-    connect_all, BayesStore, BotGuardRepo, ConversationStore, GroupSettingsRepo, MessageCacheStore,
-    ModerationRecordsRepo, PersonalMemoryStore, SelfMemoryStore, SessionSettingsRepo,
-    SpamWarningsRepo,
+    connect_all, BayesStore, BotGuardRepo, ConversationStore, CueStore, GroupSettingsRepo,
+    MessageCacheStore, ModerationRecordsRepo, PersonalMemoryStore, SelfMemoryStore,
+    SessionSettingsRepo, SpamWarningsRepo,
 };
 use std::sync::Arc;
 use teloxide::prelude::*;
 use tracing::{error, info, warn};
 
 mod agent_runtime;
+mod cue;
 mod handlers;
 mod health;
 mod history;
@@ -127,6 +128,8 @@ async fn main() -> Result<()> {
     let message_cache = MessageCacheStore::new(pools.main.clone());
     let media_learning = rmiobot_storage::MediaLearningStore::new(pools.main.clone());
     let sessions = SessionSettingsRepo::new(pools.main.clone());
+    let cues = CueStore::new(pools.main.clone());
+    let cue_provider = cue::StorageCueProvider::new(cues.clone());
     let rag = rag::RagRuntime::build(config.as_ref(), pools.main.clone())
         .await
         .context("RAG 运行时初始化失败")?;
@@ -188,6 +191,7 @@ async fn main() -> Result<()> {
         personal_memory_provider,
         moderation_runtime,
         sticker_runtime,
+        Some(cue_provider),
     );
     let judge = build_follow_up_judge(&config.ml);
     let pipeline = Arc::new(ChatPipeline::with_bayes_detector(
@@ -214,11 +218,24 @@ async fn main() -> Result<()> {
         sticker_embeddings,
         rag,
         sessions,
+        cues,
         throttle: Arc::new(throttle::ChatThrottle::new()),
         menu_sessions: Arc::new(menu_session::MenuSessionManager::new()),
     };
 
     handlers::message::spawn_sticker_embedding_backfill(bot.clone(), state.clone());
+
+    // 启动时清理过期接梗；失败只记日志，不影响启动。
+    {
+        let cues = state.cues.clone();
+        tokio::spawn(async move {
+            match cues.purge_expired().await {
+                Ok(removed) if removed > 0 => info!(removed, "已清理过期接梗"),
+                Ok(_) => {}
+                Err(error) => warn!(?error, "清理过期接梗失败"),
+            }
+        });
+    }
 
     info!("RmioBot 启动中…");
     handlers::commands::register_menu(bot.clone());

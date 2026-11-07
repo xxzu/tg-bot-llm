@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::client::{LlmChatRequest, LlmError, OpenAiClient, RoutedLlmError};
+use crate::cue::{render_cue_section, CueHint, CueProvider, MAX_INJECTED_CUES};
 use crate::history::HistoryProvider;
 use crate::memory::PersonalMemoryProvider;
 use crate::model_selection::ModelSelector;
@@ -75,6 +76,7 @@ pub struct DefaultLlmInvoker {
     models: Option<Arc<dyn ModelSelector>>,
     moderation: Option<Arc<dyn ModerationRuntime>>,
     stickers: Option<Arc<dyn StickerRuntime>>,
+    cues: Option<Arc<dyn CueProvider>>,
 }
 
 impl DefaultLlmInvoker {
@@ -88,6 +90,7 @@ impl DefaultLlmInvoker {
             models: None,
             moderation: None,
             stickers: None,
+            cues: None,
         }
     }
 
@@ -114,6 +117,29 @@ impl DefaultLlmInvoker {
     pub fn with_model_selector(mut self, selector: Arc<dyn ModelSelector>) -> Self {
         self.models = Some(selector);
         self
+    }
+
+    /// 接入接梗（cue）：命中群内约定时附加到 system prompt 末尾。
+    pub fn with_cues(mut self, provider: Arc<dyn CueProvider>) -> Self {
+        self.cues = Some(provider);
+        self
+    }
+
+    /// 本轮参与匹配的文本：当前消息 + 被引用消息。
+    async fn cue_hits(&self, ctx: &IncomingChatContext) -> Vec<CueHint> {
+        let Some(provider) = self.cues.as_ref() else {
+            return Vec::new();
+        };
+        let text = match ctx.reply_to_message_text.as_deref() {
+            Some(reply) if !reply.trim().is_empty() => {
+                format!("{}\n{}", ctx.message_text, reply)
+            }
+            _ => ctx.message_text.clone(),
+        };
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        provider.match_cues(ctx.chat_id, &text).await
     }
 
     async fn selected_model(&self, chat_id: i64) -> String {
@@ -196,15 +222,33 @@ impl DefaultLlmInvoker {
                 None => None,
             }
         };
-        let (session_persona, personal_memory) = tokio::join!(session_persona, personal_memory);
-        PromptBundle::build(PromptInput {
+        let cue_hits = self.cue_hits(ctx);
+        let (session_persona, personal_memory, cue_hits) =
+            tokio::join!(session_persona, personal_memory, cue_hits);
+        let mut bundle = PromptBundle::build(PromptInput {
             configured_system_prompt: &self.agent.system_prompt,
             bot_nickname: &self.perf.bot_nickname,
             session_persona: session_persona.as_deref(),
             personal_memory: personal_memory.as_ref(),
             context: ctx,
             limits: PromptLimits::from(&self.agent),
-        })
+        });
+        // 接梗注入：只在命中时追加，最多 3 条，且只给真正注入的那几条记命中。
+        let cue_section = render_cue_section(&cue_hits);
+        if !cue_section.is_empty() {
+            bundle.system.push_str(&cue_section);
+            if let Some(provider) = self.cues.as_ref() {
+                for hint in cue_hits.iter().take(MAX_INJECTED_CUES) {
+                    provider.record_hit(hint.id).await;
+                }
+            }
+            debug!(
+                chat_id = ctx.chat_id,
+                cues = cue_hits.len().min(MAX_INJECTED_CUES),
+                "cue hints injected"
+            );
+        }
+        bundle
     }
 
     fn fallback_simple_reply(&self, ctx: &IncomingChatContext) -> DispatchResult {

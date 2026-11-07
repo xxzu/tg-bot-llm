@@ -1,4 +1,5 @@
 use crate::client::{LlmError, OpenAiClient, RoutedLlmError};
+use crate::cue::CueProvider;
 use crate::dispatcher::DefaultLlmInvoker;
 use crate::history::HistoryProvider;
 use crate::model_health::ModelHealthStatus;
@@ -76,15 +77,18 @@ impl LlmRuntime {
         personal_memory: Arc<dyn PersonalMemoryProvider>,
         moderation: Arc<dyn ModerationRuntime>,
         stickers: Arc<dyn StickerRuntime>,
+        cues: Option<Arc<dyn CueProvider>>,
     ) -> Arc<dyn LlmInvoker> {
-        Arc::new(
-            DefaultLlmInvoker::new(self.client.clone(), self.agent.clone(), perf)
-                .with_history(history)
-                .with_personal_memory(personal_memory)
-                .with_model_selector(Arc::clone(&self.models))
-                .with_moderation(moderation)
-                .with_stickers(stickers),
-        )
+        let mut invoker = DefaultLlmInvoker::new(self.client.clone(), self.agent.clone(), perf)
+            .with_history(history)
+            .with_personal_memory(personal_memory)
+            .with_model_selector(Arc::clone(&self.models))
+            .with_moderation(moderation)
+            .with_stickers(stickers);
+        if let Some(cues) = cues {
+            invoker = invoker.with_cues(cues);
+        }
+        Arc::new(invoker)
     }
 
     pub(crate) async fn selected_model(&self, chat_id: i64) -> String {
