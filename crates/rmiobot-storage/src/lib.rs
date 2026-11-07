@@ -30,7 +30,12 @@ pub use group_config::{GroupSettings, GroupSettingsRepo};
 pub use legacy_migration::{
     backup_sqlite, migrate_bayes, migrate_group_admin, LegacyMigrationReport,
 };
-pub use media_learning::{LearnedSticker, MediaLearningStore, StickerLearningCandidate};
+pub use media_learning::{
+    available_candidates, pick_sticker, ImportedSticker, LearnedSticker, MediaLearningStore,
+    StickerCandidate, StickerImportOutcome, StickerLearningCandidate, StickerLibraryStats,
+    StickerUsageRow, STICKER_CANDIDATE_LIMIT, STICKER_PICK_POOL, STICKER_SOURCE_COLLECTED,
+    STICKER_SOURCE_IMPORTED,
+};
 pub use message_cache::{CachedMessage, KnownGroupMember, MessageCacheStore};
 pub use moderation_records::{ActiveBan, IgnoredUser, ModerationRecordsRepo, ViolationStats};
 pub use personal_memory::{

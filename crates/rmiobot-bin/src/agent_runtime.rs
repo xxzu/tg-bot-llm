@@ -7,8 +7,8 @@ use rmiobot_agent::{ModerationRuntime, StickerRuntime};
 use rmiobot_config::AgentToolsConfig;
 use rmiobot_ml::StickerEmbeddingModel;
 use rmiobot_storage::{
-    GroupSettingsRepo, MediaLearningStore, MessageCacheStore, ModerationRecordsRepo,
-    SpamWarningsRepo,
+    pick_sticker, GroupSettingsRepo, MediaLearningStore, MessageCacheStore, ModerationRecordsRepo,
+    SpamWarningsRepo, STICKER_CANDIDATE_LIMIT,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ pub struct TelegramStickerRuntime {
     media: MediaLearningStore,
     embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
     min_ready_count: u32,
+    no_repeat_hours: u64,
 }
 
 impl TelegramStickerRuntime {
@@ -32,12 +33,14 @@ impl TelegramStickerRuntime {
         media: MediaLearningStore,
         embeddings: Option<Arc<dyn StickerEmbeddingModel>>,
         min_ready_count: u32,
+        no_repeat_hours: u64,
     ) -> Self {
         Self {
             bot,
             media,
             embeddings,
             min_ready_count: min_ready_count.max(1),
+            no_repeat_hours,
         }
     }
 }
@@ -82,35 +85,58 @@ impl StickerRuntime for TelegramStickerRuntime {
                 return Ok("未发送表情包：暂时无法理解查询含义，请直接用文字回复。".to_string());
             }
         };
-        let sticker = match self
+        // 取 CLIP top-N 候选，过滤掉 no_repeat_hours 窗口内发过的，再按「语义优先、偏好次之」挑一张。
+        let candidates = match self
             .media
-            .find_semantic_sticker(chat_id, embeddings.model_id(), &embedding)
+            .semantic_candidates(
+                chat_id,
+                embeddings.model_id(),
+                &embedding,
+                STICKER_CANDIDATE_LIMIT,
+                self.no_repeat_hours,
+            )
             .await
         {
-            Ok(Some(sticker)) => sticker,
-            Ok(None) => {
-                return Ok(
-                    "未发送表情包：当前群还没有完成语义学习的候选，请直接用文字回复。".to_string(),
-                );
-            }
+            Ok(candidates) => candidates,
             Err(error) => {
                 warn!(?error, chat_id, "语义表情包检索失败，按未发送返回 Agent");
                 return Ok(format!("未发送表情包：{error}。请直接用文字回复。"));
             }
         };
+        let Some(sticker) = pick_sticker(&candidates, sticker_pick_roll(chat_id)) else {
+            return Ok(if candidates.is_empty() {
+                "未发送表情包：当前群还没有完成语义学习的候选，请直接用文字回复。".to_string()
+            } else {
+                "未发送表情包：合适的表情最近都发过了，请直接用文字回复。".to_string()
+            });
+        };
+        let file_id = sticker.file_id.clone();
+        let emoji = sticker.emoji.clone();
         self.bot
-            .send_sticker(ChatId(chat_id), InputFile::file_id(FileId(sticker.file_id)))
+            .send_sticker(ChatId(chat_id), InputFile::file_id(FileId(file_id.clone())))
             .await
             .map_err(|error| format!("发送表情包失败: {error}"))?;
+        // 记录本次发送：写入 24h 不重发窗口，同时累加偏好计数。
+        if let Err(error) = self.media.record_sticker_sent(chat_id, &file_id).await {
+            warn!(?error, chat_id, %file_id, "记录表情包发送失败");
+        }
         Ok(format!(
             "表情包已发送{}",
-            sticker
-                .emoji
+            emoji
                 .as_deref()
                 .map(|emoji| format!("（{emoji}）"))
                 .unwrap_or_default()
         ))
     }
+}
+
+/// 从候选池里挑一张时的轮转值：时间纳秒混入 chat_id，避免总挑同一张。
+fn sticker_pick_roll(chat_id: i64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (chat_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

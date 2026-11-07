@@ -27,6 +27,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub proactive: ProactiveConfig,
     #[serde(default)]
+    pub sticker: StickerConfig,
+    #[serde(default)]
     pub bayes_spam: BayesSpamConfig,
     #[serde(default)]
     pub bot_guard: BotGuardConfig,
@@ -595,6 +597,53 @@ pub struct ReactionConfig {
     /// 同一个群两次点表情的最小间隔（秒）。
     #[serde(default = "default_reaction_cooldown")]
     pub cooldown_sec: u64,
+}
+
+/// 表情包体系（对标大肥鱼）：开关、不重发窗口、导入与库存上限。
+///
+/// `enabled` 默认 **true**，与既有线上行为一致（`ml.sticker_embeddings.enabled = true`
+/// 时 `send_sticker` 工具本来就可见）；置为 `false` 时工具不再注册。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickerConfig {
+    /// `send_sticker` 工具总开关。
+    #[serde(default = "default_sticker_enabled")]
+    pub enabled: bool,
+    /// 同一张表情在这个窗口内不重复发送（小时）；0 表示不限制。
+    #[serde(default = "default_sticker_no_repeat_hours")]
+    pub no_repeat_hours: u64,
+    /// 单次导入一个表情包最多处理多少张。
+    #[serde(default = "default_sticker_import_max_per_set")]
+    pub import_max_per_set: u32,
+    /// 单个群表情库总量上限（导入 + 收集）。
+    #[serde(default = "default_sticker_library_max_per_chat")]
+    pub library_max_per_chat: u32,
+}
+
+impl Default for StickerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            no_repeat_hours: default_sticker_no_repeat_hours(),
+            import_max_per_set: default_sticker_import_max_per_set(),
+            library_max_per_chat: default_sticker_library_max_per_chat(),
+        }
+    }
+}
+
+fn default_sticker_enabled() -> bool {
+    true
+}
+
+fn default_sticker_no_repeat_hours() -> u64 {
+    24
+}
+
+fn default_sticker_import_max_per_set() -> u32 {
+    60
+}
+
+fn default_sticker_library_max_per_chat() -> u32 {
+    300
 }
 
 /// 主动搭话：群里安静太久时，机器人像群友一样偶尔插一句话。

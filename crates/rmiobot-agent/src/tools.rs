@@ -1297,6 +1297,10 @@ mod tests {
             .iter()
             .any(|spec| spec.name == "telegram_moderate"));
         assert!(runtime_specs.iter().any(|spec| spec.name == "send_sticker"));
+
+        // [sticker].enabled=false 时 runtime 缺失，sticker_enabled=false，工具不注册。
+        let disabled_specs = build_tool_specs_with_runtime(&cfg, true, false);
+        assert!(!disabled_specs.iter().any(|spec| spec.name == "send_sticker"));
     }
 
     #[tokio::test]

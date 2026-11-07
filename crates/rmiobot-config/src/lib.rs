@@ -7,7 +7,7 @@ pub use model::{
     BayesSpamConfig, BotGuardConfig, HealthConfig, MlConfig, MlEmbeddingsConfig,
     MlFollowUpJudgeConfig, MlStickerEmbeddingsConfig, PerformanceConfig, PersonalMemoryConfig,
     ProactiveConfig, ProviderRoutingConfig, RagConfig, ReactionConfig, RuntimeConfig,
-    TelegramConfig,
+    StickerConfig, TelegramConfig,
 };
 
 use figment::{
@@ -315,6 +315,21 @@ impl AppConfig {
                 return Err("personal_memory.min_confidence 必须位于 0.5..=1.0".into());
             }
         }
+        if self.sticker.import_max_per_set == 0 {
+            return Err("sticker.import_max_per_set 必须大于 0".into());
+        }
+        if self.sticker.import_max_per_set > 200 {
+            return Err("sticker.import_max_per_set 不能超过 200".into());
+        }
+        if self.sticker.library_max_per_chat < self.sticker.import_max_per_set {
+            return Err("sticker.library_max_per_chat 不能小于 import_max_per_set".into());
+        }
+        if self.sticker.library_max_per_chat > 5000 {
+            return Err("sticker.library_max_per_chat 不能超过 5000".into());
+        }
+        if self.sticker.no_repeat_hours > 24 * 30 {
+            return Err("sticker.no_repeat_hours 不能超过 720".into());
+        }
         Ok(())
     }
 
@@ -559,6 +574,41 @@ mod tests {
             .validate()
             .expect_err("zero sticker threshold must fail")
             .contains("sticker_min_ready_count"));
+    }
+
+    #[test]
+    fn sticker_limits_and_defaults_are_guarded() {
+        let defaults = StickerConfig::default();
+        assert!(defaults.enabled, "表情包默认开启，保持既有 send_sticker 行为");
+        assert_eq!(defaults.no_repeat_hours, 24);
+        assert_eq!(defaults.import_max_per_set, 60);
+        assert_eq!(defaults.library_max_per_chat, 300);
+
+        let mut cfg = AppConfig::load_example().expect("example");
+        cfg.telegram.token = "test-token".into();
+        cfg.agent.backend.api_key = "test-key".into();
+        assert!(!cfg.sticker.enabled, "示例配置保持关闭");
+        cfg.validate().expect("example sticker config");
+
+        cfg.sticker.library_max_per_chat = 10;
+        assert!(cfg
+            .validate()
+            .expect_err("library cap below import cap must fail")
+            .contains("library_max_per_chat"));
+
+        cfg.sticker.library_max_per_chat = 300;
+        cfg.sticker.import_max_per_set = 0;
+        assert!(cfg
+            .validate()
+            .expect_err("zero import cap must fail")
+            .contains("import_max_per_set"));
+
+        cfg.sticker.import_max_per_set = 60;
+        cfg.sticker.no_repeat_hours = 24 * 31;
+        assert!(cfg
+            .validate()
+            .expect_err("absurd no-repeat window must fail")
+            .contains("no_repeat_hours"));
     }
 
     #[test]

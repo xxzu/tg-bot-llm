@@ -148,6 +148,14 @@ context_length = 52
 timeout_ms = 20000
 intra_threads = 2
 
+# 表情包体系：/导入表情包 导入 TG 表情包、24h 不重发、按使用次数做偏好。
+# enabled=false 时 Agent 不会注册 send_sticker 工具。
+[sticker]
+enabled = false
+no_repeat_hours = 24
+import_max_per_set = 60
+library_max_per_chat = 300
+
 # 群历史 RAG：SQLite 保存原文与 FTS5/sqlite-vec，TurboVec 为可选压缩后端。
 [rag]
 enabled = false

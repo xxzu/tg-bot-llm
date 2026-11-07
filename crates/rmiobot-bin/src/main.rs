@@ -27,6 +27,7 @@ mod rag;
 mod runtime;
 mod spam;
 mod state;
+mod sticker;
 mod throttle;
 
 use state::AppState;
@@ -170,12 +171,21 @@ async fn main() -> Result<()> {
         .await
         .map_err(anyhow::Error::msg)?,
     );
-    let sticker_runtime = Arc::new(agent_runtime::TelegramStickerRuntime::new(
-        bot.clone(),
-        media_learning.clone(),
-        sticker_embeddings.clone(),
-        config.agent.tools.sticker_min_ready_count,
-    ));
+    // [sticker].enabled=false 时不注册 runtime，Agent 侧就不会出现 send_sticker 工具，
+    // 与关闭前的行为完全一致。
+    let sticker_runtime: Option<Arc<dyn rmiobot_agent::StickerRuntime>> =
+        if config.sticker.enabled {
+            Some(Arc::new(agent_runtime::TelegramStickerRuntime::new(
+                bot.clone(),
+                media_learning.clone(),
+                sticker_embeddings.clone(),
+                config.agent.tools.sticker_min_ready_count,
+                config.sticker.no_repeat_hours,
+            )))
+        } else {
+            info!("[sticker].enabled=false，send_sticker 工具不注册");
+            None
+        };
     let model_selector = Arc::new(history::StorageModelSelector::new(
         sessions.clone(),
         groups.clone(),

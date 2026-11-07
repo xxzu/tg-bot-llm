@@ -76,15 +76,17 @@ impl LlmRuntime {
         history: Arc<dyn HistoryProvider>,
         personal_memory: Arc<dyn PersonalMemoryProvider>,
         moderation: Arc<dyn ModerationRuntime>,
-        stickers: Arc<dyn StickerRuntime>,
+        stickers: Option<Arc<dyn StickerRuntime>>,
         cues: Option<Arc<dyn CueProvider>>,
     ) -> Arc<dyn LlmInvoker> {
         let mut invoker = DefaultLlmInvoker::new(self.client.clone(), self.agent.clone(), perf)
             .with_history(history)
             .with_personal_memory(personal_memory)
             .with_model_selector(Arc::clone(&self.models))
-            .with_moderation(moderation)
-            .with_stickers(stickers);
+            .with_moderation(moderation);
+        if let Some(stickers) = stickers {
+            invoker = invoker.with_stickers(stickers);
+        }
         if let Some(cues) = cues {
             invoker = invoker.with_cues(cues);
         }

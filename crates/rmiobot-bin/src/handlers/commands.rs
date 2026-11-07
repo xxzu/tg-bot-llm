@@ -111,6 +111,9 @@ fn group_admin_commands() -> Vec<BotCommand> {
         ("kick", "移出指定群成员"),
         ("mute", "禁言指定群成员"),
         ("unmute", "解除群成员禁言"),
+        ("stickerimport", "导入 Telegram 表情包（/导入表情包）"),
+        ("stickerlib", "查看本群表情库（/表情库）"),
+        ("stickerclear", "清空本群表情库（/清表情库 confirm）"),
     ])
 }
 
@@ -204,6 +207,23 @@ pub async fn handle_command(bot: Bot, msg: Message, state: AppState) -> Response
 
     if command == "/清梗" {
         handle_cue_clear(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    // 表情包库：导入 / 查看 / 清空，只在本群生效。
+    // 中文命令是主入口；ASCII 别名只为能进 Telegram 命令菜单（菜单只允许 a-z0-9_）。
+    if matches!(command, "/导入表情包" | "/stickerimport") {
+        handle_sticker_import(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if matches!(command, "/表情库" | "/stickerlib") {
+        handle_sticker_library(&bot, &msg, &state).await?;
+        return Ok(());
+    }
+
+    if matches!(command, "/清表情库" | "/stickerclear") {
+        handle_sticker_clear(&bot, &msg, &state).await?;
         return Ok(());
     }
 
@@ -353,7 +373,10 @@ fn group_help_text() -> &'static str {
      • /ignore /unignore /ignorelist — 忽略用户管理\n\
      • /allowbot /unallowbot /listbots — 机器人白名单\n\
      • /接梗 触发语 → 接法 — 教我一个梗（本群生效一年）\n\
-     • /接梗列表 /删梗 <id> /清梗 — 管理本群接梗\n\n\
+     • /接梗列表 /删梗 <id> /清梗 — 管理本群接梗\\n\\
+     • /导入表情包 <包名或链接> — 把 Telegram 表情包收进本群表情库\\n\\
+     • /表情库 — 查看表情库数量、来源与最近使用\\n\\
+     • /清表情库 confirm — 清空本群表情库（需 confirm）\\n\\n\\
      所有人可用：/记忆 查看自己的记忆，/忘记 <关键词> 删除相关条目。\n\n\
      时长支持 30s、10m、2h、1d；群管命令也可附带数字 user_id。\n\
      机器人需要群管理员以及删除消息、封禁用户权限。"
@@ -1125,6 +1148,124 @@ async fn handle_cue_clear(bot: &Bot, msg: &Message, state: &AppState) -> Respons
     Ok(())
 }
 
+/// `/导入表情包 <包名或链接>`：把 Telegram 表情包收进本群表情库。
+///
+/// 下载 + 编码可能要几十秒，放进后台任务跑，避免堵住 dispatcher。
+async fn handle_sticker_import(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/导入表情包").await? {
+        return Ok(());
+    }
+    if !state.config.sticker.enabled {
+        bot.send_message(
+            msg.chat.id,
+            "⚠️ 表情包功能已关闭（[sticker].enabled=false），开启后才能导入。",
+        )
+        .await?;
+        return Ok(());
+    }
+    let rest = msg
+        .text()
+        .unwrap_or("")
+        .split_once(char::is_whitespace)
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or("");
+    if rest.is_empty() {
+        bot.send_message(
+            msg.chat.id,
+            "用法：/导入表情包 <包名或 t.me 链接>\n例：/导入表情包 CatHappy\n或：/导入表情包 https://t.me/addstickers/CatHappy",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    bot.send_message(
+        msg.chat.id,
+        "⏳ 正在导入表情包：需要逐张下载并编码，完成后在这里回执。",
+    )
+    .await?;
+
+    let bot = bot.clone();
+    let state = state.clone();
+    let chat_id = msg.chat.id;
+    let input = rest.to_string();
+    tokio::spawn(async move {
+        match crate::sticker::import_sticker_set(&bot, &state, chat_id.0, &input).await {
+            Ok(report) => {
+                if let Err(error) = bot.send_message(chat_id, report).await {
+                    warn!(?error, "发送表情包导入回执失败");
+                }
+            }
+            Err(error) => {
+                warn!(chat_id = chat_id.0, %error, "导入表情包失败");
+                if let Err(send_error) = bot
+                    .send_message(chat_id, format!("⚠️ 导入失败：{error}"))
+                    .await
+                {
+                    warn!(?send_error, "发送表情包导入失败回执失败");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// `/表情库`：本群表情库数量、来源分布与最近 5 张（只报数字/时间，不发表情）。
+async fn handle_sticker_library(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/表情库").await? {
+        return Ok(());
+    }
+    match state.media_learning.library_stats(msg.chat.id.0).await {
+        Ok(stats) => {
+            bot.send_message(msg.chat.id, crate::sticker::render_library_stats(&stats))
+                .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, "查询表情库失败");
+            bot.send_message(msg.chat.id, "⚠️ 表情库查询失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `/清表情库 confirm`：清空本群表情库，必须显式带 `confirm`。
+async fn handle_sticker_clear(bot: &Bot, msg: &Message, state: &AppState) -> ResponseResult<()> {
+    if !require_group_command_admin(bot, msg, "/清表情库").await? {
+        return Ok(());
+    }
+    let confirmed = msg
+        .text()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .map(|arg| arg.eq_ignore_ascii_case("confirm"))
+        .unwrap_or(false);
+    if !confirmed {
+        bot.send_message(
+            msg.chat.id,
+            "⚠️ 这会删除本群全部表情包（不可恢复）。\n要确认请发 /清表情库 confirm",
+        )
+        .await?;
+        return Ok(());
+    }
+    match state.media_learning.clear_library(msg.chat.id.0).await {
+        Ok(0) => {
+            bot.send_message(msg.chat.id, "📭 本群表情库本来就是空的。")
+                .await?;
+        }
+        Ok(removed) => {
+            bot.send_message(msg.chat.id, format!("🧹 已清空本群表情库（{removed} 张）。"))
+                .await?;
+        }
+        Err(error) => {
+            warn!(?error, chat_id = msg.chat.id.0, "清空表情库失败");
+            bot.send_message(msg.chat.id, "⚠️ 清空失败，请稍后再试。")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// `/记忆` 单次展示的每个范围条数上限（避免回执超过 Telegram 4096 字符）。
 const MEMORY_LIST_LIMIT: u32 = 20;
 /// 回执字符上限，留出 Telegram 的余量。
@@ -1574,6 +1715,17 @@ mod menu_tests {
             "listbanuser",
         ] {
             assert!(commands.iter().any(|command| command.command == expected));
+        }
+    }
+
+    #[test]
+    fn group_admin_menu_lists_sticker_commands() {
+        let commands = group_admin_commands();
+        for expected in ["stickerimport", "stickerlib", "stickerclear"] {
+            assert!(
+                commands.iter().any(|command| command.command == expected),
+                "群管菜单缺少 {expected}（对应中文命令无法注册，Telegram 只允许 a-z0-9_）"
+            );
         }
     }
 
